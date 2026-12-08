@@ -1,0 +1,2497 @@
+//! Hard safety policy engine.
+//!
+//! This module is pure: it performs no I/O, reads no clock and holds no global
+//! state. Callers feed it vehicle telemetry and a monotonic timestamp, and ask
+//! it to judge companion requests. The same inputs always give the same
+//! verdict, which is what makes the rules unit-testable one by one.
+//!
+//! Rules of thumb used throughout:
+//!
+//! * Altitude limits are evaluated in meters above home, derived from
+//!   `GLOBAL_POSITION_INT.relative_alt`. A local NED `z` value is never
+//!   trusted on its own, because the EKF origin is not the home position.
+//! * A limit that cannot be evaluated (missing telemetry, unknown frame,
+//!   non-finite number) fails closed: the request is denied.
+//! * Rates are clamped, because a slower motion in the same direction is
+//!   always safer. Position targets outside the geofence are denied, because
+//!   silently moving a destination is not.
+
+use crate::messages::{
+    frame, type_mask, GlobalPositionInt, HomePosition, LocalPositionNed,
+    SetPositionTargetGlobalInt, SetPositionTargetLocalNed,
+};
+
+/// Earth radius used for the local tangent plane (matches ArduPilot).
+pub const EARTH_RADIUS_M: f64 = 6_378_100.0;
+
+/// MAV_CMD ids referenced by the policy.
+pub mod cmd {
+    /// MAV_CMD_NAV_RETURN_TO_LAUNCH
+    pub const NAV_RETURN_TO_LAUNCH: u16 = 20;
+    /// MAV_CMD_NAV_LAND
+    pub const NAV_LAND: u16 = 21;
+    /// MAV_CMD_NAV_TAKEOFF
+    pub const NAV_TAKEOFF: u16 = 22;
+    /// MAV_CMD_CONDITION_YAW
+    pub const CONDITION_YAW: u16 = 115;
+    /// MAV_CMD_DO_SET_MODE
+    pub const DO_SET_MODE: u16 = 176;
+    /// MAV_CMD_DO_CHANGE_SPEED
+    pub const DO_CHANGE_SPEED: u16 = 178;
+    /// MAV_CMD_DO_SET_RELAY
+    pub const DO_SET_RELAY: u16 = 181;
+    /// MAV_CMD_DO_SET_SERVO
+    pub const DO_SET_SERVO: u16 = 183;
+    /// MAV_CMD_DO_FENCE_ENABLE
+    pub const DO_FENCE_ENABLE: u16 = 207;
+    /// MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN
+    pub const PREFLIGHT_REBOOT_SHUTDOWN: u16 = 246;
+    /// MAV_CMD_COMPONENT_ARM_DISARM
+    pub const COMPONENT_ARM_DISARM: u16 = 400;
+    /// MAV_CMD_GET_HOME_POSITION
+    pub const GET_HOME_POSITION: u16 = 410;
+    /// MAV_CMD_SET_MESSAGE_INTERVAL
+    pub const SET_MESSAGE_INTERVAL: u16 = 511;
+    /// MAV_CMD_REQUEST_MESSAGE
+    pub const REQUEST_MESSAGE: u16 = 512;
+    /// MAV_CMD_REQUEST_PROTOCOL_VERSION
+    pub const REQUEST_PROTOCOL_VERSION: u16 = 519;
+    /// MAV_CMD_REQUEST_AUTOPILOT_CAPABILITIES
+    pub const REQUEST_AUTOPILOT_CAPABILITIES: u16 = 520;
+}
+
+/// How a command interacts with vehicle control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommandClass {
+    /// Read-only requests. Allowed in every supervisor state.
+    Telemetry,
+    /// Anything that changes what the vehicle does. Only allowed while the
+    /// companion holds control authority.
+    Control,
+}
+
+/// A command the policy knows how to validate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// MAV_CMD id.
+    pub id: u16,
+    /// Name without the `MAV_CMD_` prefix.
+    pub name: &'static str,
+    /// Control class.
+    pub class: CommandClass,
+}
+
+/// Commands that may appear in the allowlist. Each one has a dedicated
+/// validator in [`PolicyEngine::evaluate_command`]. Anything else cannot be
+/// allowlisted, so an operator cannot open a path the engine does not check.
+pub const SUPPORTED_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        id: cmd::NAV_RETURN_TO_LAUNCH,
+        name: "NAV_RETURN_TO_LAUNCH",
+        class: CommandClass::Control,
+    },
+    CommandSpec {
+        id: cmd::NAV_LAND,
+        name: "NAV_LAND",
+        class: CommandClass::Control,
+    },
+    CommandSpec {
+        id: cmd::NAV_TAKEOFF,
+        name: "NAV_TAKEOFF",
+        class: CommandClass::Control,
+    },
+    CommandSpec {
+        id: cmd::CONDITION_YAW,
+        name: "CONDITION_YAW",
+        class: CommandClass::Control,
+    },
+    CommandSpec {
+        id: cmd::DO_SET_MODE,
+        name: "DO_SET_MODE",
+        class: CommandClass::Control,
+    },
+    CommandSpec {
+        id: cmd::DO_CHANGE_SPEED,
+        name: "DO_CHANGE_SPEED",
+        class: CommandClass::Control,
+    },
+    CommandSpec {
+        id: cmd::COMPONENT_ARM_DISARM,
+        name: "COMPONENT_ARM_DISARM",
+        class: CommandClass::Control,
+    },
+    CommandSpec {
+        id: cmd::GET_HOME_POSITION,
+        name: "GET_HOME_POSITION",
+        class: CommandClass::Telemetry,
+    },
+    CommandSpec {
+        id: cmd::SET_MESSAGE_INTERVAL,
+        name: "SET_MESSAGE_INTERVAL",
+        class: CommandClass::Telemetry,
+    },
+    CommandSpec {
+        id: cmd::REQUEST_MESSAGE,
+        name: "REQUEST_MESSAGE",
+        class: CommandClass::Telemetry,
+    },
+    CommandSpec {
+        id: cmd::REQUEST_PROTOCOL_VERSION,
+        name: "REQUEST_PROTOCOL_VERSION",
+        class: CommandClass::Telemetry,
+    },
+    CommandSpec {
+        id: cmd::REQUEST_AUTOPILOT_CAPABILITIES,
+        name: "REQUEST_AUTOPILOT_CAPABILITIES",
+        class: CommandClass::Telemetry,
+    },
+];
+
+/// Commands that are refused unconditionally and can never be allowlisted.
+/// Each one can defeat a safety layer, move an actuator, or brick the vehicle.
+pub const BLOCKED_COMMANDS: &[(u16, &str)] = &[
+    (179, "DO_SET_HOME"),
+    (180, "DO_SET_PARAMETER"),
+    (181, "DO_SET_RELAY"),
+    (182, "DO_REPEAT_RELAY"),
+    (183, "DO_SET_SERVO"),
+    (184, "DO_REPEAT_SERVO"),
+    (185, "DO_FLIGHTTERMINATION"),
+    (207, "DO_FENCE_ENABLE"),
+    (208, "DO_PARACHUTE"),
+    (209, "DO_MOTOR_TEST"),
+    (211, "DO_GRIPPER"),
+    (217, "DO_SEND_SCRIPT_MESSAGE"),
+    (218, "DO_AUX_FUNCTION"),
+    (222, "DO_GUIDED_LIMITS"),
+    (241, "PREFLIGHT_CALIBRATION"),
+    (242, "PREFLIGHT_SET_SENSOR_OFFSETS"),
+    (243, "PREFLIGHT_UAVCAN"),
+    (245, "PREFLIGHT_STORAGE"),
+    (246, "PREFLIGHT_REBOOT_SHUTDOWN"),
+    (252, "OVERRIDE_GOTO"),
+    (300, "MISSION_START"),
+    (500, "START_RX_PAIR"),
+    (526, "STORAGE_FORMAT"),
+    (5300, "DO_SET_SAFETY_SWITCH_STATE"),
+    (32000, "CAN_FORWARD"),
+    (42006, "FIXED_MAG_CAL_YAW"),
+    (42007, "SET_EKF_SOURCE_SET"),
+    (42424, "DO_START_MAG_CAL"),
+    (42425, "DO_ACCEPT_MAG_CAL"),
+    (42600, "DO_WINCH"),
+    (42650, "FLASH_BOOTLOADER"),
+    (42651, "BATTERY_RESET"),
+    (42701, "SCRIPTING"),
+    (43003, "EXTERNAL_POSITION_ESTIMATE"),
+];
+
+/// Message ids that may never be placed on the companion passthrough list.
+/// Each one is an alternate control or configuration path that would bypass
+/// the inspected setpoint and command messages.
+pub const NEVER_PASSTHROUGH: &[(u32, &str)] = &[
+    (11, "SET_MODE"),
+    (23, "PARAM_SET"),
+    (39, "MISSION_ITEM"),
+    (48, "SET_GPS_GLOBAL_ORIGIN"),
+    (69, "MANUAL_CONTROL"),
+    (70, "RC_CHANNELS_OVERRIDE"),
+    (73, "MISSION_ITEM_INT"),
+    (75, "COMMAND_INT"),
+    (76, "COMMAND_LONG"),
+    (82, "SET_ATTITUDE_TARGET"),
+    (84, "SET_POSITION_TARGET_LOCAL_NED"),
+    (86, "SET_POSITION_TARGET_GLOBAL_INT"),
+    (110, "FILE_TRANSFER_PROTOCOL"),
+    (126, "SERIAL_CONTROL"),
+    (243, "SET_HOME_POSITION"),
+    (256, "SETUP_SIGNING"),
+    (323, "PARAM_EXT_SET"),
+    (11002, "DEVICE_OP_WRITE"),
+];
+
+/// Telemetry streams the supervisor depends on. A companion may not slow
+/// these below [`PROTECTED_STREAM_MAX_INTERVAL_US`] or switch them off.
+pub const PROTECTED_STREAMS: &[u32] = &[0, 32, 33];
+/// Longest interval a companion may request for a protected stream.
+pub const PROTECTED_STREAM_MAX_INTERVAL_US: f32 = 500_000.0;
+
+/// Messages forwarded from companion to flight controller without inspection
+/// when no explicit list is configured. All are read-only requests or protocol
+/// housekeeping.
+pub const DEFAULT_PASSTHROUGH: &[u32] = &[
+    4,   // PING
+    20,  // PARAM_REQUEST_READ
+    21,  // PARAM_REQUEST_LIST
+    40,  // MISSION_REQUEST
+    43,  // MISSION_REQUEST_LIST
+    47,  // MISSION_ACK
+    51,  // MISSION_REQUEST_INT
+    66,  // REQUEST_DATA_STREAM
+    111, // TIMESYNC
+];
+
+/// Name of a MAV_CMD the policy knows about.
+pub fn command_name(id: u16) -> Option<&'static str> {
+    SUPPORTED_COMMANDS
+        .iter()
+        .find(|c| c.id == id)
+        .map(|c| c.name)
+        .or_else(|| {
+            BLOCKED_COMMANDS
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, n)| *n)
+        })
+}
+
+/// Parse a command given as a number, a bare name or a `MAV_CMD_` name.
+pub fn parse_command(s: &str) -> Option<u16> {
+    let t = s.trim();
+    if let Ok(n) = t.parse::<u16>() {
+        return Some(n);
+    }
+    let upper = t.to_ascii_uppercase();
+    let bare = upper.strip_prefix("MAV_CMD_").unwrap_or(&upper);
+    SUPPORTED_COMMANDS
+        .iter()
+        .find(|c| c.name == bare)
+        .map(|c| c.id)
+        .or_else(|| {
+            BLOCKED_COMMANDS
+                .iter()
+                .find(|(_, n)| *n == bare)
+                .map(|(i, _)| *i)
+        })
+}
+
+/// True when the command is on the unconditional block list.
+pub fn is_blocked_command(id: u16) -> bool {
+    BLOCKED_COMMANDS.iter().any(|(i, _)| *i == id)
+}
+
+/// Specification of a supported command.
+pub fn supported_command(id: u16) -> Option<&'static CommandSpec> {
+    SUPPORTED_COMMANDS.iter().find(|c| c.id == id)
+}
+
+/// Motion envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Limits {
+    /// Lowest altitude above home a companion may command, meters.
+    pub min_alt_m: f64,
+    /// Highest altitude above home a companion may command, meters.
+    pub max_alt_m: f64,
+    /// Geofence cylinder radius around home, meters.
+    pub max_radius_m: f64,
+    /// Horizontal speed limit, m/s.
+    pub max_horiz_speed_mps: f64,
+    /// Climb rate limit, m/s.
+    pub max_climb_rate_mps: f64,
+    /// Descent rate limit, m/s.
+    pub max_descent_rate_mps: f64,
+    /// Yaw rate limit, rad/s.
+    pub max_yaw_rate_rad_s: f64,
+    /// Deny every motion request while position telemetry is stale.
+    pub require_valid_telemetry: bool,
+    /// Age after which telemetry counts as stale, milliseconds.
+    pub telemetry_timeout_ms: u64,
+    /// Accept AMSL altitude frames by converting through the home altitude.
+    pub allow_absolute_alt_frames: bool,
+    /// Accept setpoints that carry a position target. The autopilot flies to
+    /// a position target at its own waypoint speed, which this supervisor
+    /// cannot bound, so strict speed enforcement needs this set to false.
+    pub allow_position_targets: bool,
+    /// Look-ahead used to slow velocity setpoints near a limit, seconds.
+    pub velocity_horizon_s: f64,
+}
+
+/// Command and message rules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CommandRules {
+    /// Allowlisted MAV_CMD ids.
+    pub allow: Vec<u16>,
+    /// Custom modes a companion may request with DO_SET_MODE.
+    pub allowed_modes: Vec<u32>,
+    /// Whether PARAM_SET is forwarded at all.
+    pub allow_param_set: bool,
+    /// When non-empty, the only parameter names PARAM_SET may touch.
+    pub param_allowlist: Vec<String>,
+    /// Message ids forwarded to the flight controller without inspection.
+    pub passthrough_msg_ids: Vec<u32>,
+}
+
+/// Complete policy configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolicyConfig {
+    /// Motion envelope.
+    pub limits: Limits,
+    /// Command and message rules.
+    pub commands: CommandRules,
+}
+
+/// Latest valid global position fix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlobalFix {
+    /// Latitude, degrees.
+    pub lat_deg: f64,
+    /// Longitude, degrees.
+    pub lon_deg: f64,
+    /// Altitude above home, meters.
+    pub rel_alt_m: f64,
+    /// Altitude above mean sea level, meters.
+    pub alt_amsl_m: f64,
+    /// Heading in radians, when the autopilot reports one.
+    pub heading_rad: Option<f64>,
+    /// Monotonic receive time, milliseconds.
+    pub t_ms: u64,
+}
+
+/// Latest local position fix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalFix {
+    /// North of the EKF origin, meters.
+    pub n: f64,
+    /// East of the EKF origin, meters.
+    pub e: f64,
+    /// Down from the EKF origin, meters.
+    pub d: f64,
+    /// Monotonic receive time, milliseconds.
+    pub t_ms: u64,
+}
+
+/// Where the tracked home position came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeSource {
+    /// HOME_POSITION message from the autopilot.
+    HomePosition,
+    /// First valid GLOBAL_POSITION_INT after startup.
+    StartupFix,
+    /// GLOBAL_POSITION_INT at the moment the vehicle armed.
+    ArmingFix,
+}
+
+impl HomeSource {
+    /// Stable identifier used in audit records.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            HomeSource::HomePosition => "HOME_POSITION",
+            HomeSource::StartupFix => "startup_fix",
+            HomeSource::ArmingFix => "arming_fix",
+        }
+    }
+}
+
+/// Tracked home position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Home {
+    /// Latitude, degrees.
+    pub lat_deg: f64,
+    /// Longitude, degrees.
+    pub lon_deg: f64,
+    /// Altitude above mean sea level, meters.
+    pub alt_amsl_m: f64,
+    /// Origin of this value.
+    pub source: HomeSource,
+}
+
+/// One limit that was applied to a request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Clamp {
+    /// Configuration key of the limit that fired.
+    pub limit: &'static str,
+    /// Message field that was changed.
+    pub field: &'static str,
+    /// Value the companion asked for.
+    pub requested: f64,
+    /// Value that was forwarded.
+    pub applied: f64,
+}
+
+/// Reason a request was refused.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Deny {
+    /// Stable machine-readable reason code.
+    pub code: &'static str,
+    /// Human-readable specifics.
+    pub detail: String,
+}
+
+fn deny<T>(code: &'static str, detail: impl Into<String>) -> Verdict<T> {
+    Verdict::Deny(Deny {
+        code,
+        detail: detail.into(),
+    })
+}
+
+/// Outcome of judging a setpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict<T> {
+    /// Forward unchanged.
+    Allow,
+    /// Forward the modified message.
+    Clamped(T, Vec<Clamp>),
+    /// Do not forward.
+    Deny(Deny),
+}
+
+/// A command in a form common to COMMAND_LONG and COMMAND_INT.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CommandRequest {
+    /// MAV_CMD id.
+    pub command: u16,
+    /// param1 through param7. For COMMAND_INT, param5 and param6 hold x and y
+    /// converted to float and are informational only.
+    pub params: [f32; 7],
+    /// Coordinate frame for COMMAND_INT, `None` for COMMAND_LONG.
+    pub frame: Option<u8>,
+}
+
+/// Outcome of judging a command.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandVerdict {
+    /// Forward unchanged.
+    Allow,
+    /// Forward with these parameters instead.
+    Clamped([f32; 7], Vec<Clamp>),
+    /// Do not forward.
+    Deny(Deny),
+}
+
+struct Mask {
+    pos: bool,
+    vel: bool,
+    yaw: bool,
+    yaw_rate: bool,
+}
+
+fn parse_mask(mask: u16) -> Result<Mask, Deny> {
+    let d = |code: &'static str, detail: String| Deny { code, detail };
+    if mask & type_mask::FORCE_SET != 0 {
+        return Err(d(
+            "force_setpoint_unsupported",
+            format!("type_mask 0x{mask:04x} sets the force bit"),
+        ));
+    }
+    let pos = mask & type_mask::POS_IGNORE;
+    let vel = mask & type_mask::VEL_IGNORE;
+    let acc = mask & type_mask::ACC_IGNORE;
+    if pos != 0 && pos != type_mask::POS_IGNORE {
+        return Err(d(
+            "partial_axis_mask",
+            format!("type_mask 0x{mask:04x} ignores only some position axes"),
+        ));
+    }
+    if vel != 0 && vel != type_mask::VEL_IGNORE {
+        return Err(d(
+            "partial_axis_mask",
+            format!("type_mask 0x{mask:04x} ignores only some velocity axes"),
+        ));
+    }
+    if acc != type_mask::ACC_IGNORE {
+        return Err(d(
+            "acceleration_setpoint_unsupported",
+            format!("type_mask 0x{mask:04x} enables acceleration fields"),
+        ));
+    }
+    let m = Mask {
+        pos: pos == 0,
+        vel: vel == 0,
+        yaw: mask & type_mask::YAW_IGNORE == 0,
+        yaw_rate: mask & type_mask::YAW_RATE_IGNORE == 0,
+    };
+    if !m.pos && !m.vel {
+        return Err(d(
+            "empty_setpoint",
+            format!("type_mask 0x{mask:04x} carries neither position nor velocity"),
+        ));
+    }
+    Ok(m)
+}
+
+/// North and east offset in meters of a point from a reference.
+pub fn ne_offset(lat_deg: f64, lon_deg: f64, ref_lat_deg: f64, ref_lon_deg: f64) -> (f64, f64) {
+    let dlat = (lat_deg - ref_lat_deg).to_radians();
+    let mut dlon = lon_deg - ref_lon_deg;
+    if dlon > 180.0 {
+        dlon -= 360.0;
+    } else if dlon < -180.0 {
+        dlon += 360.0;
+    }
+    let mid = ((lat_deg + ref_lat_deg) * 0.5).to_radians();
+    (
+        dlat * EARTH_RADIUS_M,
+        dlon.to_radians() * EARTH_RADIUS_M * mid.cos(),
+    )
+}
+
+/// Limit a horizontal velocity so the vehicle does not cross a circle of
+/// radius `radius` centered on the origin within `horizon` seconds.
+///
+/// `p` is the current offset from the center, `v` the requested velocity.
+/// Returns the velocity to use instead, or `None` when no change is needed.
+///
+/// Inside the circle the vector is scaled down, which keeps its direction.
+/// On or outside the circle only the component pointing straight back at the
+/// center survives.
+pub fn fence_velocity(
+    p: (f64, f64),
+    v: (f64, f64),
+    radius: f64,
+    horizon: f64,
+) -> Option<(f64, f64)> {
+    let speed = v.0.hypot(v.1);
+    if speed == 0.0 {
+        return None;
+    }
+    let d = p.0.hypot(p.1);
+    if d + speed * horizon <= radius {
+        return None;
+    }
+    let q = (p.0 + v.0 * horizon, p.1 + v.1 * horizon);
+    if q.0.hypot(q.1) <= radius {
+        return None;
+    }
+    if d >= radius {
+        let r_hat = (p.0 / d, p.1 / d);
+        let radial = v.0 * r_hat.0 + v.1 * r_hat.1;
+        if radial < 0.0 {
+            return Some((r_hat.0 * radial, r_hat.1 * radial));
+        }
+        return Some((0.0, 0.0));
+    }
+    // Solve |p + s v T| = R for the largest s in [0, 1).
+    let a = speed * speed * horizon * horizon;
+    let b = 2.0 * horizon * (p.0 * v.0 + p.1 * v.1);
+    let c = d * d - radius * radius;
+    let disc = (b * b - 4.0 * a * c).max(0.0);
+    let s = ((-b + disc.sqrt()) / (2.0 * a)).clamp(0.0, 1.0);
+    Some((v.0 * s, v.1 * s))
+}
+
+/// The policy engine. Holds configuration plus the latest telemetry.
+#[derive(Debug, Clone)]
+pub struct PolicyEngine {
+    cfg: PolicyConfig,
+    global: Option<GlobalFix>,
+    local: Option<LocalFix>,
+    home: Option<Home>,
+}
+
+impl PolicyEngine {
+    /// Create an engine with no telemetry.
+    pub fn new(cfg: PolicyConfig) -> Self {
+        PolicyEngine {
+            cfg,
+            global: None,
+            local: None,
+            home: None,
+        }
+    }
+
+    /// Active configuration.
+    pub fn config(&self) -> &PolicyConfig {
+        &self.cfg
+    }
+
+    /// Tracked home position.
+    pub fn home(&self) -> Option<Home> {
+        self.home
+    }
+
+    /// Latest global fix regardless of age.
+    pub fn global_fix(&self) -> Option<GlobalFix> {
+        self.global
+    }
+
+    /// True when a GLOBAL_POSITION_INT newer than the timeout is held.
+    pub fn telemetry_fresh(&self, now_ms: u64) -> bool {
+        self.fresh_global(now_ms).is_some()
+    }
+
+    fn fresh_global(&self, now_ms: u64) -> Option<GlobalFix> {
+        self.global
+            .filter(|g| now_ms.saturating_sub(g.t_ms) <= self.cfg.limits.telemetry_timeout_ms)
+    }
+
+    fn fresh_local(&self, now_ms: u64) -> Option<LocalFix> {
+        self.local
+            .filter(|l| now_ms.saturating_sub(l.t_ms) <= self.cfg.limits.telemetry_timeout_ms)
+    }
+
+    /// Ingest GLOBAL_POSITION_INT from the autopilot. A fix at exactly
+    /// (0, 0) or outside the valid coordinate range is what an autopilot
+    /// reports before it has a position, and is ignored.
+    ///
+    /// Returns the home position when this fix was latched as the fallback
+    /// home (no HOME_POSITION has been seen yet).
+    pub fn on_global_position(&mut self, g: &GlobalPositionInt, now_ms: u64) -> Option<Home> {
+        if (g.lat == 0 && g.lon == 0) || g.lat.abs() > 900_000_000 || g.lon.abs() > 1_800_000_000 {
+            return None;
+        }
+        let fix = GlobalFix {
+            lat_deg: g.lat as f64 * 1e-7,
+            lon_deg: g.lon as f64 * 1e-7,
+            rel_alt_m: g.relative_alt as f64 * 1e-3,
+            alt_amsl_m: g.alt as f64 * 1e-3,
+            heading_rad: if g.hdg == u16::MAX {
+                None
+            } else {
+                Some((g.hdg as f64 * 0.01).to_radians())
+            },
+            t_ms: now_ms,
+        };
+        self.global = Some(fix);
+        if self.home.is_none() {
+            let home = Self::home_from_fix(&fix, HomeSource::StartupFix);
+            self.home = Some(home);
+            return Some(home);
+        }
+        None
+    }
+
+    fn home_from_fix(fix: &GlobalFix, source: HomeSource) -> Home {
+        Home {
+            lat_deg: fix.lat_deg,
+            lon_deg: fix.lon_deg,
+            // relative_alt is already measured from the autopilot's home, so
+            // this recovers the home altitude wherever the vehicle is.
+            alt_amsl_m: fix.alt_amsl_m - fix.rel_alt_m,
+            source,
+        }
+    }
+
+    /// Ingest LOCAL_POSITION_NED from the autopilot.
+    pub fn on_local_position(&mut self, l: &LocalPositionNed, now_ms: u64) {
+        if !(l.x.is_finite() && l.y.is_finite() && l.z.is_finite()) {
+            return;
+        }
+        self.local = Some(LocalFix {
+            n: l.x as f64,
+            e: l.y as f64,
+            d: l.z as f64,
+            t_ms: now_ms,
+        });
+    }
+
+    /// Ingest HOME_POSITION from the autopilot. This is authoritative and
+    /// replaces any fallback. Returns the new home when it changed.
+    pub fn on_home_position(&mut self, h: &HomePosition) -> Option<Home> {
+        if (h.latitude == 0 && h.longitude == 0)
+            || h.latitude.abs() > 900_000_000
+            || h.longitude.abs() > 1_800_000_000
+        {
+            return None;
+        }
+        let home = Home {
+            lat_deg: h.latitude as f64 * 1e-7,
+            lon_deg: h.longitude as f64 * 1e-7,
+            alt_amsl_m: h.altitude as f64 * 1e-3,
+            source: HomeSource::HomePosition,
+        };
+        if self.home == Some(home) {
+            return None;
+        }
+        self.home = Some(home);
+        Some(home)
+    }
+
+    /// Notify the engine that the vehicle just armed. While no HOME_POSITION
+    /// has been received, the fallback home is moved to the arming location,
+    /// which is where ArduPilot sets its own home.
+    pub fn on_armed(&mut self, now_ms: u64) -> Option<Home> {
+        if matches!(self.home, Some(h) if h.source == HomeSource::HomePosition) {
+            return None;
+        }
+        let fix = self.fresh_global(now_ms)?;
+        let home = Self::home_from_fix(&fix, HomeSource::ArmingFix);
+        self.home = Some(home);
+        Some(home)
+    }
+
+    /// Current horizontal distance from home in meters, when known.
+    pub fn distance_from_home_m(&self, now_ms: u64) -> Option<f64> {
+        let fix = self.fresh_global(now_ms)?;
+        let home = self.home?;
+        let (n, e) = ne_offset(fix.lat_deg, fix.lon_deg, home.lat_deg, home.lon_deg);
+        Some(n.hypot(e))
+    }
+
+    /// True when a companion message id is forwarded without inspection.
+    pub fn message_passthrough(&self, msgid: u32) -> bool {
+        self.cfg.commands.passthrough_msg_ids.contains(&msgid)
+    }
+
+    /// Judge SET_POSITION_TARGET_LOCAL_NED.
+    pub fn evaluate_local_setpoint(
+        &self,
+        sp: &SetPositionTargetLocalNed,
+        now_ms: u64,
+    ) -> Verdict<SetPositionTargetLocalNed> {
+        let lim = &self.cfg.limits;
+        let mask = match parse_mask(sp.type_mask) {
+            Ok(m) => m,
+            Err(d) => return Verdict::Deny(d),
+        };
+        if mask.pos && !lim.allow_position_targets {
+            return deny(
+                "position_targets_disabled",
+                "allow_position_targets is false: only velocity setpoints are accepted",
+            );
+        }
+        let f = sp.coordinate_frame;
+        let body = match f {
+            frame::LOCAL_NED | frame::LOCAL_OFFSET_NED => false,
+            frame::BODY_NED | frame::BODY_OFFSET_NED => true,
+            _ => return deny("unsupported_frame", format!("coordinate_frame {f}")),
+        };
+        if let Some(d) = non_finite(
+            &mask,
+            [sp.x, sp.y, sp.z],
+            [sp.vx, sp.vy, sp.vz],
+            sp.yaw,
+            sp.yaw_rate,
+        ) {
+            return Verdict::Deny(d);
+        }
+        let fix = self.fresh_global(now_ms);
+        if lim.require_valid_telemetry && fix.is_none() {
+            return deny("telemetry_stale", "no fresh GLOBAL_POSITION_INT");
+        }
+
+        let mut out = *sp;
+        let mut clamps = Vec::new();
+
+        if mask.pos {
+            let Some(fix) = fix else {
+                return deny(
+                    "position_target_unverifiable",
+                    "no fresh GLOBAL_POSITION_INT to evaluate the target against",
+                );
+            };
+            let Some(home) = self.home else {
+                return deny("home_unknown", "home position has not been established");
+            };
+            let local = if f == frame::LOCAL_NED {
+                match self.fresh_local(now_ms) {
+                    Some(l) => Some(l),
+                    None => {
+                        return deny(
+                            "local_position_unavailable",
+                            "LOCAL_NED target needs fresh LOCAL_POSITION_NED to relate the EKF origin to home",
+                        )
+                    }
+                }
+            } else {
+                None
+            };
+
+            // Altitude above home of the target. For offset frames z is a
+            // delta from the current position. For LOCAL_NED z is measured
+            // from the EKF origin, so the current local z is used to cancel
+            // the origin and leave a delta as well.
+            let base = fix.rel_alt_m + local.map_or(0.0, |l| l.d);
+            let target_alt = base - sp.z as f64;
+            let bounded = target_alt.clamp(lim.min_alt_m, lim.max_alt_m);
+            if bounded != target_alt {
+                out.z = (base - bounded) as f32;
+                clamps.push(Clamp {
+                    limit: if target_alt > bounded {
+                        "max_alt_m"
+                    } else {
+                        "min_alt_m"
+                    },
+                    field: "z",
+                    requested: target_alt,
+                    applied: bounded,
+                });
+            }
+
+            // Horizontal distance of the target from home.
+            let cur = ne_offset(fix.lat_deg, fix.lon_deg, home.lat_deg, home.lon_deg);
+            let (x, y) = (sp.x as f64, sp.y as f64);
+            let target_dist = match (f, local, fix.heading_rad) {
+                (frame::LOCAL_NED, Some(l), _) => (cur.0 + x - l.n).hypot(cur.1 + y - l.e),
+                (frame::LOCAL_OFFSET_NED, _, _) => (cur.0 + x).hypot(cur.1 + y),
+                (_, _, Some(psi)) => {
+                    let (n, e) = body_to_ne(x, y, psi);
+                    (cur.0 + n).hypot(cur.1 + e)
+                }
+                // Heading unknown: assume the offset points straight away
+                // from home, which is the worst case.
+                (_, _, None) => cur.0.hypot(cur.1) + x.hypot(y),
+            };
+            if target_dist > lim.max_radius_m {
+                return deny(
+                    "geofence_radius",
+                    format!(
+                        "target {:.1} m from home exceeds max_radius_m {:.1}",
+                        target_dist, lim.max_radius_m
+                    ),
+                );
+            }
+        }
+
+        if mask.vel {
+            let v = [sp.vx as f64, sp.vy as f64, sp.vz as f64];
+            let before = clamps.len();
+            let limited = self.limit_velocity(v, body, fix, &mut clamps);
+            if clamps.len() != before {
+                out.vx = limited[0] as f32;
+                out.vy = limited[1] as f32;
+                out.vz = limited[2] as f32;
+            }
+        }
+
+        if mask.yaw_rate {
+            if let Some(yr) = self.limit_yaw_rate(sp.yaw_rate as f64, &mut clamps) {
+                out.yaw_rate = yr as f32;
+            }
+        }
+
+        if clamps.is_empty() {
+            Verdict::Allow
+        } else {
+            Verdict::Clamped(out, clamps)
+        }
+    }
+
+    /// Judge SET_POSITION_TARGET_GLOBAL_INT.
+    pub fn evaluate_global_setpoint(
+        &self,
+        sp: &SetPositionTargetGlobalInt,
+        now_ms: u64,
+    ) -> Verdict<SetPositionTargetGlobalInt> {
+        let lim = &self.cfg.limits;
+        let mask = match parse_mask(sp.type_mask) {
+            Ok(m) => m,
+            Err(d) => return Verdict::Deny(d),
+        };
+        if mask.pos && !lim.allow_position_targets {
+            return deny(
+                "position_targets_disabled",
+                "allow_position_targets is false: only velocity setpoints are accepted",
+            );
+        }
+        let f = sp.coordinate_frame;
+        let absolute = match f {
+            frame::GLOBAL_RELATIVE_ALT | frame::GLOBAL_RELATIVE_ALT_INT => false,
+            frame::GLOBAL | frame::GLOBAL_INT => {
+                if !lim.allow_absolute_alt_frames {
+                    return deny(
+                        "absolute_altitude_frame_denied",
+                        format!("coordinate_frame {f} uses AMSL altitude and allow_absolute_alt_frames is false"),
+                    );
+                }
+                true
+            }
+            frame::GLOBAL_TERRAIN_ALT | frame::GLOBAL_TERRAIN_ALT_INT => {
+                return deny(
+                    "terrain_frame_unsupported",
+                    format!("coordinate_frame {f} cannot be related to altitude above home"),
+                )
+            }
+            _ => return deny("unsupported_frame", format!("coordinate_frame {f}")),
+        };
+        if let Some(d) = non_finite(
+            &mask,
+            [0.0, 0.0, sp.alt],
+            [sp.vx, sp.vy, sp.vz],
+            sp.yaw,
+            sp.yaw_rate,
+        ) {
+            return Verdict::Deny(d);
+        }
+        let fix = self.fresh_global(now_ms);
+        if lim.require_valid_telemetry && fix.is_none() {
+            return deny("telemetry_stale", "no fresh GLOBAL_POSITION_INT");
+        }
+
+        let mut out = *sp;
+        let mut clamps = Vec::new();
+
+        if mask.pos {
+            let Some(home) = self.home else {
+                return deny("home_unknown", "home position has not been established");
+            };
+            if sp.lat_int.abs() > 900_000_000 || sp.lon_int.abs() > 1_800_000_000 {
+                return deny(
+                    "invalid_coordinates",
+                    format!("lat_int {} lon_int {}", sp.lat_int, sp.lon_int),
+                );
+            }
+            let offset = if absolute { home.alt_amsl_m } else { 0.0 };
+            let target_alt = sp.alt as f64 - offset;
+            let bounded = target_alt.clamp(lim.min_alt_m, lim.max_alt_m);
+            if bounded != target_alt {
+                out.alt = (bounded + offset) as f32;
+                clamps.push(Clamp {
+                    limit: if target_alt > bounded {
+                        "max_alt_m"
+                    } else {
+                        "min_alt_m"
+                    },
+                    field: "alt",
+                    requested: target_alt,
+                    applied: bounded,
+                });
+            }
+            let (n, e) = ne_offset(
+                sp.lat_int as f64 * 1e-7,
+                sp.lon_int as f64 * 1e-7,
+                home.lat_deg,
+                home.lon_deg,
+            );
+            let target_dist = n.hypot(e);
+            if target_dist > lim.max_radius_m {
+                return deny(
+                    "geofence_radius",
+                    format!(
+                        "target {:.1} m from home exceeds max_radius_m {:.1}",
+                        target_dist, lim.max_radius_m
+                    ),
+                );
+            }
+        }
+
+        if mask.vel {
+            let v = [sp.vx as f64, sp.vy as f64, sp.vz as f64];
+            let before = clamps.len();
+            let limited = self.limit_velocity(v, false, fix, &mut clamps);
+            if clamps.len() != before {
+                out.vx = limited[0] as f32;
+                out.vy = limited[1] as f32;
+                out.vz = limited[2] as f32;
+            }
+        }
+
+        if mask.yaw_rate {
+            if let Some(yr) = self.limit_yaw_rate(sp.yaw_rate as f64, &mut clamps) {
+                out.yaw_rate = yr as f32;
+            }
+        }
+
+        if clamps.is_empty() {
+            Verdict::Allow
+        } else {
+            Verdict::Clamped(out, clamps)
+        }
+    }
+
+    fn limit_yaw_rate(&self, yaw_rate: f64, clamps: &mut Vec<Clamp>) -> Option<f64> {
+        let max = self.cfg.limits.max_yaw_rate_rad_s;
+        if yaw_rate.abs() <= max {
+            return None;
+        }
+        let applied = max.copysign(yaw_rate);
+        clamps.push(Clamp {
+            limit: "max_yaw_rate_rad_s",
+            field: "yaw_rate",
+            requested: yaw_rate,
+            applied,
+        });
+        Some(applied)
+    }
+
+    /// Apply every velocity limit. `v` is (x, y, z) with z down positive. In
+    /// body frames x is forward and y is right. Vertical axes are the same in
+    /// both, because ArduCopter only rotates by yaw.
+    fn limit_velocity(
+        &self,
+        v: [f64; 3],
+        body: bool,
+        fix: Option<GlobalFix>,
+        clamps: &mut Vec<Clamp>,
+    ) -> [f64; 3] {
+        let lim = &self.cfg.limits;
+        let mut out = v;
+
+        // Horizontal speed: scale both components to keep the direction.
+        let speed = out[0].hypot(out[1]);
+        if speed > lim.max_horiz_speed_mps {
+            let s = lim.max_horiz_speed_mps / speed;
+            out[0] *= s;
+            out[1] *= s;
+            clamps.push(Clamp {
+                limit: "max_horiz_speed_mps",
+                field: "vx,vy",
+                requested: speed,
+                applied: lim.max_horiz_speed_mps,
+            });
+        }
+
+        // Vertical rates. z is down, so negative is a climb.
+        if -out[2] > lim.max_climb_rate_mps {
+            clamps.push(Clamp {
+                limit: "max_climb_rate_mps",
+                field: "vz",
+                requested: -out[2],
+                applied: lim.max_climb_rate_mps,
+            });
+            out[2] = -lim.max_climb_rate_mps;
+        } else if out[2] > lim.max_descent_rate_mps {
+            clamps.push(Clamp {
+                limit: "max_descent_rate_mps",
+                field: "vz",
+                requested: out[2],
+                applied: lim.max_descent_rate_mps,
+            });
+            out[2] = lim.max_descent_rate_mps;
+        }
+
+        let Some(fix) = fix else {
+            return out;
+        };
+        let horizon = lim.velocity_horizon_s;
+
+        // Altitude envelope: never command a vertical rate that would cross
+        // the ceiling or floor within the look-ahead horizon.
+        if out[2] < 0.0 {
+            let allowed = ((lim.max_alt_m - fix.rel_alt_m) / horizon).max(0.0);
+            if -out[2] > allowed {
+                clamps.push(Clamp {
+                    limit: "max_alt_m",
+                    field: "vz",
+                    requested: -out[2],
+                    applied: allowed,
+                });
+                out[2] = -allowed;
+            }
+        } else if out[2] > 0.0 {
+            let allowed = ((fix.rel_alt_m - lim.min_alt_m) / horizon).max(0.0);
+            if out[2] > allowed {
+                clamps.push(Clamp {
+                    limit: "min_alt_m",
+                    field: "vz",
+                    requested: out[2],
+                    applied: allowed,
+                });
+                out[2] = allowed;
+            }
+        }
+
+        // Geofence cylinder.
+        let Some(home) = self.home else {
+            return out;
+        };
+        let p = ne_offset(fix.lat_deg, fix.lon_deg, home.lat_deg, home.lon_deg);
+        let speed = out[0].hypot(out[1]);
+        if speed == 0.0 {
+            return out;
+        }
+        let fenced = match (body, fix.heading_rad) {
+            (false, _) => fence_velocity(p, (out[0], out[1]), lim.max_radius_m, horizon),
+            (true, Some(psi)) => {
+                let ne = body_to_ne(out[0], out[1], psi);
+                fence_velocity(p, ne, lim.max_radius_m, horizon).map(|(n, e)| ne_to_body(n, e, psi))
+            }
+            (true, None) => {
+                // Heading unknown: bound the speed so that no direction can
+                // reach the fence within the horizon.
+                let d = p.0.hypot(p.1);
+                let room = (lim.max_radius_m - d).max(0.0);
+                if speed * horizon > room {
+                    let s = room / (speed * horizon);
+                    Some((out[0] * s, out[1] * s))
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some((a, b)) = fenced {
+            clamps.push(Clamp {
+                limit: "max_radius_m",
+                field: "vx,vy",
+                requested: speed,
+                applied: a.hypot(b),
+            });
+            out[0] = a;
+            out[1] = b;
+        }
+        out
+    }
+
+    /// Classify a command without looking at its parameters. Denies commands
+    /// on the block list and commands that are not allowlisted.
+    pub fn classify_command(&self, command: u16) -> Result<CommandClass, Deny> {
+        if is_blocked_command(command) {
+            return Err(Deny {
+                code: "dangerous_command_blocked",
+                detail: format!(
+                    "MAV_CMD {} ({}) is never forwarded",
+                    command,
+                    command_name(command).unwrap_or("?")
+                ),
+            });
+        }
+        if !self.cfg.commands.allow.contains(&command) {
+            return Err(Deny {
+                code: "command_not_allowlisted",
+                detail: format!("MAV_CMD {command} is not in the allowlist"),
+            });
+        }
+        match supported_command(command) {
+            Some(spec) => Ok(spec.class),
+            None => Err(Deny {
+                code: "command_unsupported",
+                detail: format!("MAV_CMD {command} has no validator"),
+            }),
+        }
+    }
+
+    /// Judge a command including its parameters.
+    pub fn evaluate_command(&self, req: &CommandRequest, now_ms: u64) -> CommandVerdict {
+        if let Err(d) = self.classify_command(req.command) {
+            return CommandVerdict::Deny(d);
+        }
+        let lim = &self.cfg.limits;
+        let p = req.params;
+        let d = |code: &'static str, detail: String| CommandVerdict::Deny(Deny { code, detail });
+        match req.command {
+            cmd::NAV_TAKEOFF => {
+                if lim.require_valid_telemetry && self.fresh_global(now_ms).is_none() {
+                    return d("telemetry_stale", "no fresh GLOBAL_POSITION_INT".into());
+                }
+                if let Some(f) = req.frame {
+                    if f != frame::GLOBAL_RELATIVE_ALT && f != frame::GLOBAL_RELATIVE_ALT_INT {
+                        return d(
+                            "takeoff_frame_unsupported",
+                            format!("frame {f} is not relative to home"),
+                        );
+                    }
+                }
+                let alt = p[6] as f64;
+                if !alt.is_finite() {
+                    return d("non_finite_value", "takeoff altitude is not finite".into());
+                }
+                let bounded = alt.clamp(lim.min_alt_m, lim.max_alt_m);
+                if bounded != alt {
+                    let mut out = p;
+                    out[6] = bounded as f32;
+                    return CommandVerdict::Clamped(
+                        out,
+                        vec![Clamp {
+                            limit: if alt > bounded {
+                                "max_alt_m"
+                            } else {
+                                "min_alt_m"
+                            },
+                            field: "param7",
+                            requested: alt,
+                            applied: bounded,
+                        }],
+                    );
+                }
+                CommandVerdict::Allow
+            }
+            cmd::NAV_LAND | cmd::NAV_RETURN_TO_LAUNCH => CommandVerdict::Allow,
+            cmd::DO_SET_MODE => {
+                if p[0] != 1.0 {
+                    return d(
+                        "base_mode_must_be_custom",
+                        format!(
+                            "param1 {} must be exactly MAV_MODE_FLAG_CUSTOM_MODE_ENABLED (1)",
+                            p[0]
+                        ),
+                    );
+                }
+                let mode = p[1];
+                if !mode.is_finite() || mode < 0.0 || mode.fract() != 0.0 {
+                    return d(
+                        "mode_not_allowed",
+                        format!("custom mode {mode} is not a mode number"),
+                    );
+                }
+                if !self.cfg.commands.allowed_modes.contains(&(mode as u32)) {
+                    return d(
+                        "mode_not_allowed",
+                        format!("custom mode {} is not in allowed_modes", mode as u32),
+                    );
+                }
+                CommandVerdict::Allow
+            }
+            cmd::CONDITION_YAW => {
+                if !p[0].is_finite() || !p[1].is_finite() || p[1] < 0.0 {
+                    return d(
+                        "non_finite_value",
+                        "CONDITION_YAW angle or rate is invalid".into(),
+                    );
+                }
+                let max_deg_s = lim.max_yaw_rate_rad_s.to_degrees();
+                if p[1] as f64 > max_deg_s {
+                    let mut out = p;
+                    out[1] = max_deg_s as f32;
+                    return CommandVerdict::Clamped(
+                        out,
+                        vec![Clamp {
+                            limit: "max_yaw_rate_rad_s",
+                            field: "param2",
+                            requested: p[1] as f64,
+                            applied: max_deg_s,
+                        }],
+                    );
+                }
+                CommandVerdict::Allow
+            }
+            cmd::DO_CHANGE_SPEED => {
+                if !p[1].is_finite() {
+                    return d(
+                        "non_finite_value",
+                        "DO_CHANGE_SPEED speed is not finite".into(),
+                    );
+                }
+                let kind = p[0];
+                let (limit, max) = if kind == 0.0 || kind == 1.0 {
+                    ("max_horiz_speed_mps", lim.max_horiz_speed_mps)
+                } else if kind == 2.0 {
+                    ("max_climb_rate_mps", lim.max_climb_rate_mps)
+                } else if kind == 3.0 {
+                    ("max_descent_rate_mps", lim.max_descent_rate_mps)
+                } else {
+                    return d(
+                        "speed_type_unsupported",
+                        format!("DO_CHANGE_SPEED speed type {kind}"),
+                    );
+                };
+                if p[1] as f64 > max {
+                    let mut out = p;
+                    out[1] = max as f32;
+                    return CommandVerdict::Clamped(
+                        out,
+                        vec![Clamp {
+                            limit,
+                            field: "param2",
+                            requested: p[1] as f64,
+                            applied: max,
+                        }],
+                    );
+                }
+                CommandVerdict::Allow
+            }
+            cmd::COMPONENT_ARM_DISARM => {
+                if p[0] != 0.0 && p[0] != 1.0 {
+                    return d(
+                        "invalid_arm_request",
+                        format!("param1 {} is not 0 or 1", p[0]),
+                    );
+                }
+                if p[1] != 0.0 {
+                    return d(
+                        "forced_arm_disarm",
+                        format!(
+                            "param2 {} would bypass arming checks or disarm in flight",
+                            p[1]
+                        ),
+                    );
+                }
+                CommandVerdict::Allow
+            }
+            cmd::SET_MESSAGE_INTERVAL => {
+                let id = p[0];
+                if !id.is_finite() || id < 0.0 || id.fract() != 0.0 {
+                    return d("invalid_message_id", format!("param1 {id}"));
+                }
+                if PROTECTED_STREAMS.contains(&(id as u32)) {
+                    let interval = p[1];
+                    if !(interval > 0.0 && interval <= PROTECTED_STREAM_MAX_INTERVAL_US) {
+                        return d(
+                            "protected_stream_interval",
+                            format!(
+                                "message {} feeds the supervisor, interval {} us would starve it",
+                                id as u32, interval
+                            ),
+                        );
+                    }
+                }
+                CommandVerdict::Allow
+            }
+            cmd::REQUEST_MESSAGE
+            | cmd::GET_HOME_POSITION
+            | cmd::REQUEST_PROTOCOL_VERSION
+            | cmd::REQUEST_AUTOPILOT_CAPABILITIES => CommandVerdict::Allow,
+            other => d(
+                "command_unsupported",
+                format!("MAV_CMD {other} has no validator"),
+            ),
+        }
+    }
+
+    /// Judge PARAM_SET for the given parameter name.
+    pub fn evaluate_param_set(&self, name: &str) -> Result<(), Deny> {
+        let rules = &self.cfg.commands;
+        if !rules.allow_param_set {
+            return Err(Deny {
+                code: "param_set_disabled",
+                detail: format!("PARAM_SET {name} refused, allow_param_set is false"),
+            });
+        }
+        if !rules.param_allowlist.is_empty() && !rules.param_allowlist.iter().any(|p| p == name) {
+            return Err(Deny {
+                code: "param_not_allowlisted",
+                detail: format!("PARAM_SET {name} is not in param_allowlist"),
+            });
+        }
+        Ok(())
+    }
+}
+
+fn non_finite(mask: &Mask, pos: [f32; 3], vel: [f32; 3], yaw: f32, yaw_rate: f32) -> Option<Deny> {
+    let bad = (mask.pos && pos.iter().any(|v| !v.is_finite()))
+        || (mask.vel && vel.iter().any(|v| !v.is_finite()))
+        || (mask.yaw && !yaw.is_finite())
+        || (mask.yaw_rate && !yaw_rate.is_finite());
+    bad.then(|| Deny {
+        code: "non_finite_value",
+        detail: "setpoint contains NaN or infinity in an active field".into(),
+    })
+}
+
+/// Rotate a body-frame (forward, right) vector into (north, east).
+fn body_to_ne(fwd: f64, right: f64, psi: f64) -> (f64, f64) {
+    let (s, c) = psi.sin_cos();
+    (fwd * c - right * s, fwd * s + right * c)
+}
+
+/// Rotate a (north, east) vector into body-frame (forward, right).
+fn ne_to_body(n: f64, e: f64, psi: f64) -> (f64, f64) {
+    let (s, c) = psi.sin_cos();
+    (n * c + e * s, -n * s + e * c)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::mavlink_v2::msg_name;
+
+    pub(crate) const HOME_LAT: i32 = -353_632_610;
+    pub(crate) const HOME_LON: i32 = 1_491_652_300;
+    const VEL_ONLY: u16 = 0x0DC7; // velocity + yaw rate ignored
+    const VEL_YAWRATE: u16 = 0x05C7; // velocity + yaw rate
+    const POS_ONLY: u16 = 0x0DF8;
+
+    pub(crate) fn test_config() -> PolicyConfig {
+        PolicyConfig {
+            limits: Limits {
+                min_alt_m: 2.0,
+                max_alt_m: 30.0,
+                max_radius_m: 100.0,
+                max_horiz_speed_mps: 5.0,
+                max_climb_rate_mps: 2.0,
+                max_descent_rate_mps: 1.5,
+                max_yaw_rate_rad_s: 1.0,
+                require_valid_telemetry: true,
+                telemetry_timeout_ms: 1500,
+                allow_absolute_alt_frames: false,
+                allow_position_targets: true,
+                velocity_horizon_s: 1.0,
+            },
+            commands: CommandRules {
+                allow: vec![22, 21, 20, 176, 115, 512, 511],
+                allowed_modes: vec![4, 5, 6, 9, 17],
+                allow_param_set: false,
+                param_allowlist: vec![],
+                passthrough_msg_ids: DEFAULT_PASSTHROUGH.to_vec(),
+            },
+        }
+    }
+
+    /// GLOBAL_POSITION_INT at a north/east offset from home.
+    pub(crate) fn gpi_at(
+        north_m: f64,
+        east_m: f64,
+        rel_alt_m: f64,
+        hdg_cdeg: u16,
+    ) -> GlobalPositionInt {
+        let lat0 = HOME_LAT as f64 * 1e-7;
+        let dlat = (north_m / EARTH_RADIUS_M).to_degrees();
+        let dlon = (east_m / (EARTH_RADIUS_M * lat0.to_radians().cos())).to_degrees();
+        GlobalPositionInt {
+            time_boot_ms: 0,
+            lat: HOME_LAT + (dlat * 1e7).round() as i32,
+            lon: HOME_LON + (dlon * 1e7).round() as i32,
+            alt: 584_000 + (rel_alt_m * 1000.0).round() as i32,
+            relative_alt: (rel_alt_m * 1000.0).round() as i32,
+            vx: 0,
+            vy: 0,
+            vz: 0,
+            hdg: hdg_cdeg,
+        }
+    }
+
+    fn home_msg() -> HomePosition {
+        HomePosition {
+            latitude: HOME_LAT,
+            longitude: HOME_LON,
+            altitude: 584_000,
+        }
+    }
+
+    /// Engine with home set and the vehicle at the given offset.
+    fn engine_at(north: f64, east: f64, alt: f64, hdg: u16) -> PolicyEngine {
+        let mut e = PolicyEngine::new(test_config());
+        e.on_home_position(&home_msg());
+        e.on_global_position(&gpi_at(north, east, alt, hdg), 1000);
+        e
+    }
+
+    fn local(mask: u16, frame: u8) -> SetPositionTargetLocalNed {
+        SetPositionTargetLocalNed {
+            time_boot_ms: 0,
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            afx: 0.0,
+            afy: 0.0,
+            afz: 0.0,
+            yaw: 0.0,
+            yaw_rate: 0.0,
+            type_mask: mask,
+            target_system: 1,
+            target_component: 1,
+            coordinate_frame: frame,
+        }
+    }
+
+    fn global(mask: u16, frame: u8, north: f64, east: f64, alt: f32) -> SetPositionTargetGlobalInt {
+        let g = gpi_at(north, east, 0.0, 0);
+        SetPositionTargetGlobalInt {
+            time_boot_ms: 0,
+            lat_int: g.lat,
+            lon_int: g.lon,
+            alt,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            afx: 0.0,
+            afy: 0.0,
+            afz: 0.0,
+            yaw: 0.0,
+            yaw_rate: 0.0,
+            type_mask: mask,
+            target_system: 1,
+            target_component: 1,
+            coordinate_frame: frame,
+        }
+    }
+
+    fn clamped<T: Clone>(v: Verdict<T>) -> (T, Vec<Clamp>) {
+        match v {
+            Verdict::Clamped(m, c) => (m, c),
+            Verdict::Allow => panic!("expected clamp, got allow"),
+            Verdict::Deny(d) => panic!("expected clamp, got deny {d:?}"),
+        }
+    }
+
+    fn denied<T: std::fmt::Debug>(v: Verdict<T>) -> &'static str {
+        match v {
+            Verdict::Deny(d) => d.code,
+            other => panic!("expected deny, got {other:?}"),
+        }
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-3
+    }
+
+    // ---- tables -----------------------------------------------------------
+
+    #[test]
+    fn never_passthrough_names_match_message_table() {
+        for (id, name) in NEVER_PASSTHROUGH {
+            assert_eq!(msg_name(*id), *name, "msg id {id}");
+        }
+        for id in DEFAULT_PASSTHROUGH {
+            assert!(
+                !NEVER_PASSTHROUGH.iter().any(|(n, _)| n == id),
+                "default passthrough id {id} is on the never list"
+            );
+            assert_ne!(msg_name(*id), "UNKNOWN");
+        }
+    }
+
+    #[test]
+    fn command_tables_do_not_overlap() {
+        for spec in SUPPORTED_COMMANDS {
+            assert!(
+                !is_blocked_command(spec.id),
+                "{} is both supported and blocked",
+                spec.name
+            );
+        }
+        assert_eq!(parse_command("NAV_TAKEOFF"), Some(22));
+        assert_eq!(parse_command("mav_cmd_nav_land"), Some(21));
+        assert_eq!(parse_command("183"), Some(183));
+        assert_eq!(parse_command("DO_SET_SERVO"), Some(183));
+        assert_eq!(parse_command("NOT_A_COMMAND"), None);
+        assert_eq!(command_name(207), Some("DO_FENCE_ENABLE"));
+        assert_eq!(command_name(246), Some("PREFLIGHT_REBOOT_SHUTDOWN"));
+    }
+
+    // ---- telemetry --------------------------------------------------------
+
+    #[test]
+    fn motion_is_denied_without_any_telemetry() {
+        let e = PolicyEngine::new(test_config());
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = 1.0;
+        assert_eq!(denied(e.evaluate_local_setpoint(&sp, 0)), "telemetry_stale");
+        let g = global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, 10.0);
+        assert_eq!(denied(e.evaluate_global_setpoint(&g, 0)), "telemetry_stale");
+    }
+
+    #[test]
+    fn motion_is_denied_when_telemetry_goes_stale() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = 1.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 2500), Verdict::Allow);
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 2501)),
+            "telemetry_stale"
+        );
+        assert!(e.telemetry_fresh(2500));
+        assert!(!e.telemetry_fresh(2501));
+    }
+
+    #[test]
+    fn invalid_fix_does_not_count_as_telemetry() {
+        let mut e = PolicyEngine::new(test_config());
+        let mut g = gpi_at(0.0, 0.0, 10.0, 0);
+        g.lat = 0;
+        g.lon = 0;
+        assert!(e.on_global_position(&g, 1000).is_none());
+        assert!(!e.telemetry_fresh(1000));
+        assert!(e.home().is_none());
+    }
+
+    #[test]
+    fn without_required_telemetry_rates_are_still_clamped_and_positions_denied() {
+        let mut cfg = test_config();
+        cfg.limits.require_valid_telemetry = false;
+        let e = PolicyEngine::new(cfg);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = 50.0;
+        let (m, _) = clamped(e.evaluate_local_setpoint(&sp, 0));
+        assert!(near(m.vx as f64, 5.0));
+        let mut pos = local(POS_ONLY, frame::LOCAL_OFFSET_NED);
+        pos.z = -5.0;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&pos, 0)),
+            "position_target_unverifiable"
+        );
+        let g = global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, 10.0);
+        assert_eq!(denied(e.evaluate_global_setpoint(&g, 0)), "home_unknown");
+    }
+
+    // ---- home tracking ----------------------------------------------------
+
+    #[test]
+    fn home_falls_back_to_first_valid_fix_then_home_position_wins() {
+        let mut e = PolicyEngine::new(test_config());
+        let latched = e
+            .on_global_position(&gpi_at(20.0, 0.0, 0.0, 0), 100)
+            .unwrap();
+        assert_eq!(latched.source, HomeSource::StartupFix);
+        // A later fix does not move the fallback.
+        assert!(e
+            .on_global_position(&gpi_at(40.0, 0.0, 0.0, 0), 200)
+            .is_none());
+        assert!((e.distance_from_home_m(200).unwrap() - 20.0).abs() < 0.05);
+        // HOME_POSITION is authoritative.
+        let h = e.on_home_position(&home_msg()).unwrap();
+        assert_eq!(h.source, HomeSource::HomePosition);
+        assert!((e.distance_from_home_m(200).unwrap() - 40.0).abs() < 0.05);
+        // Repeating the same HOME_POSITION is not a change.
+        assert!(e.on_home_position(&home_msg()).is_none());
+    }
+
+    #[test]
+    fn fallback_home_is_relatched_at_arming_but_home_position_is_kept() {
+        let mut e = PolicyEngine::new(test_config());
+        e.on_global_position(&gpi_at(0.0, 0.0, 0.0, 0), 100);
+        e.on_global_position(&gpi_at(0.0, 30.0, 0.0, 0), 200);
+        let h = e.on_armed(250).unwrap();
+        assert_eq!(h.source, HomeSource::ArmingFix);
+        assert!(near(e.distance_from_home_m(250).unwrap(), 0.0));
+
+        e.on_home_position(&home_msg());
+        assert!(e.on_armed(260).is_none());
+        assert_eq!(e.home().unwrap().source, HomeSource::HomePosition);
+    }
+
+    #[test]
+    fn fallback_home_altitude_is_recovered_from_relative_alt() {
+        let mut e = PolicyEngine::new(test_config());
+        // First fix arrives while already 12 m above home.
+        let h = e
+            .on_global_position(&gpi_at(0.0, 0.0, 12.0, 0), 100)
+            .unwrap();
+        assert!(near(h.alt_amsl_m, 584.0));
+    }
+
+    #[test]
+    fn distance_from_home_is_accurate() {
+        let e = engine_at(30.0, 40.0, 10.0, 0);
+        assert!((e.distance_from_home_m(1000).unwrap() - 50.0).abs() < 0.05);
+        let (n, east) = ne_offset(-35.3632610, 149.1652300, -35.3632610, 149.1652300);
+        assert_eq!((n, east), (0.0, 0.0));
+        // Longitude wrap across the antimeridian.
+        let (_, e2) = ne_offset(0.0, -179.9995, 0.0, 179.9995);
+        assert!((e2 - 111.3).abs() < 0.5, "{e2}");
+    }
+
+    // ---- altitude: position targets --------------------------------------
+
+    #[test]
+    fn offset_target_above_ceiling_is_clamped_from_relative_alt() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(POS_ONLY, frame::LOCAL_OFFSET_NED);
+        sp.z = -100.0; // 100 m up from 10 m
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.z as f64, -20.0)); // 10 m + 20 m = ceiling
+        assert_eq!(c[0].limit, "max_alt_m");
+        assert!(near(c[0].requested, 110.0) && near(c[0].applied, 30.0));
+    }
+
+    #[test]
+    fn offset_target_below_floor_is_clamped_up() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(POS_ONLY, frame::BODY_OFFSET_NED);
+        sp.z = 9.5; // down to 0.5 m
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.z as f64, 8.0));
+        assert_eq!(c[0].limit, "min_alt_m");
+    }
+
+    #[test]
+    fn local_ned_altitude_uses_relative_alt_not_raw_down() {
+        // EKF origin is 20 m above home: the vehicle is 25 m above home but
+        // only 5 m above the origin.
+        let mut e = engine_at(0.0, 0.0, 25.0, 0);
+        e.on_local_position(
+            &LocalPositionNed {
+                time_boot_ms: 0,
+                x: 0.0,
+                y: 0.0,
+                z: -5.0,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+            },
+            1000,
+        );
+        // Raw down says 12 m, which looks legal. Above home it is 32 m.
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -12.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(c[0].requested, 32.0));
+        assert!(near(m.z as f64, -10.0)); // 10 m above origin = 30 m above home
+    }
+
+    #[test]
+    fn local_ned_target_that_only_looks_too_high_is_allowed() {
+        // EKF origin is 20 m below home: 25 m above origin is 5 m above home.
+        let mut e = engine_at(0.0, 0.0, 5.0, 0);
+        e.on_local_position(
+            &LocalPositionNed {
+                time_boot_ms: 0,
+                x: 0.0,
+                y: 0.0,
+                z: -25.0,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+            },
+            1000,
+        );
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -45.0; // 45 m above origin = 25 m above home
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn local_ned_position_requires_local_position_telemetry() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -10.0;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "local_position_unavailable"
+        );
+    }
+
+    #[test]
+    fn global_relative_alt_is_clamped_to_ceiling_and_floor() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        for f in [frame::GLOBAL_RELATIVE_ALT, frame::GLOBAL_RELATIVE_ALT_INT] {
+            let (m, c) =
+                clamped(e.evaluate_global_setpoint(&global(POS_ONLY, f, 10.0, 0.0, 120.0), 1000));
+            assert_eq!(m.alt, 30.0);
+            assert_eq!(c[0].limit, "max_alt_m");
+            let (m, c) =
+                clamped(e.evaluate_global_setpoint(&global(POS_ONLY, f, 10.0, 0.0, 0.5), 1000));
+            assert_eq!(m.alt, 2.0);
+            assert_eq!(c[0].limit, "min_alt_m");
+            assert_eq!(
+                e.evaluate_global_setpoint(&global(POS_ONLY, f, 10.0, 0.0, 15.0), 1000),
+                Verdict::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn absolute_altitude_frames_are_denied_by_default() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        for f in [frame::GLOBAL, frame::GLOBAL_INT] {
+            assert_eq!(
+                denied(e.evaluate_global_setpoint(&global(POS_ONLY, f, 0.0, 0.0, 600.0), 1000)),
+                "absolute_altitude_frame_denied"
+            );
+        }
+    }
+
+    #[test]
+    fn position_targets_can_be_disabled_leaving_velocity_control() {
+        let mut cfg = test_config();
+        cfg.limits.allow_position_targets = false;
+        let mut e = PolicyEngine::new(cfg);
+        e.on_home_position(&home_msg());
+        e.on_global_position(&gpi_at(0.0, 0.0, 10.0, 0), 1000);
+        // A position target well inside the envelope is still refused.
+        match e.evaluate_global_setpoint(
+            &global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 5.0, 0.0, 10.0),
+            1000,
+        ) {
+            Verdict::Deny(d) => assert_eq!(d.code, "position_targets_disabled"),
+            other => panic!("expected denial, got {other:?}"),
+        }
+        let mut pos = local(POS_ONLY, frame::LOCAL_OFFSET_NED);
+        pos.x = 1.0;
+        match e.evaluate_local_setpoint(&pos, 1000) {
+            Verdict::Deny(d) => assert_eq!(d.code, "position_targets_disabled"),
+            other => panic!("expected denial, got {other:?}"),
+        }
+        // Velocity setpoints are unaffected.
+        let mut vel = local(VEL_ONLY, frame::LOCAL_NED);
+        vel.vx = 1.0;
+        assert_eq!(e.evaluate_local_setpoint(&vel, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn absolute_altitude_frames_convert_through_home_when_enabled() {
+        let mut cfg = test_config();
+        cfg.limits.allow_absolute_alt_frames = true;
+        let mut e = PolicyEngine::new(cfg);
+        e.on_home_position(&home_msg());
+        e.on_global_position(&gpi_at(0.0, 0.0, 10.0, 0), 1000);
+        // 600 m AMSL is 16 m above the 584 m home: legal.
+        assert_eq!(
+            e.evaluate_global_setpoint(&global(POS_ONLY, frame::GLOBAL_INT, 0.0, 0.0, 600.0), 1000),
+            Verdict::Allow
+        );
+        // 700 m AMSL is 116 m above home: clamp to 584 + 30.
+        let (m, _) = clamped(
+            e.evaluate_global_setpoint(&global(POS_ONLY, frame::GLOBAL, 0.0, 0.0, 700.0), 1000),
+        );
+        assert_eq!(m.alt, 614.0);
+    }
+
+    #[test]
+    fn terrain_and_unknown_frames_are_denied() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        for f in [frame::GLOBAL_TERRAIN_ALT, frame::GLOBAL_TERRAIN_ALT_INT] {
+            assert_eq!(
+                denied(e.evaluate_global_setpoint(&global(POS_ONLY, f, 0.0, 0.0, 10.0), 1000)),
+                "terrain_frame_unsupported"
+            );
+        }
+        assert_eq!(
+            denied(e.evaluate_global_setpoint(&global(POS_ONLY, 1, 0.0, 0.0, 10.0), 1000)),
+            "unsupported_frame"
+        );
+        for f in [0u8, 2, 3, 4, 5, 6, 10, 12, 20] {
+            let mut sp = local(VEL_ONLY, f);
+            sp.vx = 1.0;
+            assert_eq!(
+                denied(e.evaluate_local_setpoint(&sp, 1000)),
+                "unsupported_frame"
+            );
+        }
+    }
+
+    // ---- geofence: position targets --------------------------------------
+
+    #[test]
+    fn global_target_outside_radius_is_denied() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let inside = global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 60.0, 79.0, 10.0);
+        assert_eq!(e.evaluate_global_setpoint(&inside, 1000), Verdict::Allow);
+        let outside = global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 60.0, 81.0, 10.0);
+        assert_eq!(
+            denied(e.evaluate_global_setpoint(&outside, 1000)),
+            "geofence_radius"
+        );
+    }
+
+    #[test]
+    fn global_target_with_invalid_coordinates_is_denied() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, 10.0);
+        sp.lat_int = 910_000_000;
+        assert_eq!(
+            denied(e.evaluate_global_setpoint(&sp, 1000)),
+            "invalid_coordinates"
+        );
+    }
+
+    #[test]
+    fn local_offset_target_is_measured_from_home_not_from_vehicle() {
+        // Vehicle is already 80 m north of home.
+        let e = engine_at(80.0, 0.0, 10.0, 0);
+        let mut sp = local(POS_ONLY, frame::LOCAL_OFFSET_NED);
+        sp.x = 15.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+        sp.x = 25.0;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "geofence_radius"
+        );
+        // Moving back toward home is fine however large the step.
+        sp.x = -150.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn local_ned_target_accounts_for_ekf_origin_offset() {
+        // Vehicle 50 m east of home, EKF origin 200 m west of the vehicle.
+        let mut e = engine_at(0.0, 50.0, 10.0, 0);
+        e.on_local_position(
+            &LocalPositionNed {
+                time_boot_ms: 0,
+                x: 0.0,
+                y: 200.0,
+                z: -10.0,
+                vx: 0.0,
+                vy: 0.0,
+                vz: 0.0,
+            },
+            1000,
+        );
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -10.0;
+        sp.y = 240.0; // 40 m east of the vehicle = 90 m from home
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+        sp.y = 260.0; // 110 m from home
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "geofence_radius"
+        );
+        // Raw magnitude is large but the point is at home: allowed.
+        sp.y = 150.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn body_frame_target_is_rotated_by_heading() {
+        // 80 m north of home, facing south: forward moves toward home.
+        let e = engine_at(80.0, 0.0, 10.0, 18_000);
+        let mut sp = local(POS_ONLY, frame::BODY_OFFSET_NED);
+        sp.x = 60.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+        // Facing north the same request leaves the fence.
+        let e = engine_at(80.0, 0.0, 10.0, 0);
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "geofence_radius"
+        );
+        // BODY_NED positions are offsets too (ArduCopter semantics).
+        let mut sp = local(POS_ONLY, frame::BODY_NED);
+        sp.y = 70.0; // right = east when facing north
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "geofence_radius"
+        );
+    }
+
+    #[test]
+    fn body_frame_target_without_heading_uses_worst_case() {
+        let e = engine_at(80.0, 0.0, 10.0, u16::MAX);
+        let mut sp = local(POS_ONLY, frame::BODY_OFFSET_NED);
+        sp.x = -19.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+        sp.x = -21.0;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "geofence_radius"
+        );
+    }
+
+    // ---- velocity clamps --------------------------------------------------
+
+    #[test]
+    fn horizontal_speed_is_scaled_preserving_direction() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = 12.0;
+        sp.vy = -16.0; // 20 m/s
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.vx as f64, 3.0) && near(m.vy as f64, -4.0));
+        assert!(near((m.vy / m.vx) as f64, (sp.vy / sp.vx) as f64));
+        assert_eq!(c[0].limit, "max_horiz_speed_mps");
+        assert!(near(c[0].requested, 20.0) && near(c[0].applied, 5.0));
+        // Fields the policy did not touch are bit-identical.
+        assert_eq!(m.vz, sp.vz);
+        assert_eq!(m.type_mask, sp.type_mask);
+    }
+
+    #[test]
+    fn speed_within_limits_is_allowed_unchanged() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(VEL_YAWRATE, frame::LOCAL_NED);
+        sp.vx = 3.0;
+        sp.vy = 4.0;
+        sp.vz = -1.0;
+        sp.yaw_rate = -0.9;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn climb_and_descent_rates_are_clamped_separately() {
+        let e = engine_at(0.0, 0.0, 15.0, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vz = -8.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.vz as f64, -2.0));
+        assert_eq!(c[0].limit, "max_climb_rate_mps");
+        sp.vz = 8.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.vz as f64, 1.5));
+        assert_eq!(c[0].limit, "max_descent_rate_mps");
+    }
+
+    #[test]
+    fn yaw_rate_is_clamped_with_sign() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(VEL_YAWRATE, frame::LOCAL_NED);
+        sp.yaw_rate = -3.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert_eq!(m.yaw_rate, -1.0);
+        assert_eq!(c[0].limit, "max_yaw_rate_rad_s");
+        // Ignored yaw rate is left alone even when large.
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = 1.0;
+        sp.yaw_rate = 9.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn global_setpoint_velocity_and_yaw_rate_are_clamped() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = global(VEL_YAWRATE, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, 0.0);
+        sp.vx = 0.0;
+        sp.vy = 50.0;
+        sp.vz = -9.0;
+        sp.yaw_rate = 4.0;
+        let (m, c) = clamped(e.evaluate_global_setpoint(&sp, 1000));
+        assert!(near(m.vy as f64, 5.0) && near(m.vz as f64, -2.0));
+        assert_eq!(m.yaw_rate, 1.0);
+        assert_eq!(c.len(), 3);
+    }
+
+    #[test]
+    fn climb_is_stopped_at_the_ceiling() {
+        let e = engine_at(0.0, 0.0, 29.5, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vz = -2.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.vz as f64, -0.5));
+        assert_eq!(c[0].limit, "max_alt_m");
+        // At or above the ceiling no climb at all, but descent is free.
+        let e = engine_at(0.0, 0.0, 31.0, 0);
+        let (m, _) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert_eq!(m.vz, 0.0);
+        sp.vz = 1.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn descent_is_stopped_at_the_floor() {
+        let e = engine_at(0.0, 0.0, 2.6, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vz = 1.5;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.vz as f64, 0.6));
+        assert_eq!(c[0].limit, "min_alt_m");
+        // Below the floor (for example during takeoff) climbing is allowed.
+        let e = engine_at(0.0, 0.0, 1.0, 0);
+        let (m, _) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert_eq!(m.vz, 0.0);
+        sp.vz = -1.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    // ---- geofence: velocity ----------------------------------------------
+
+    #[test]
+    fn outward_velocity_is_scaled_to_stop_at_the_fence() {
+        let e = engine_at(97.0, 0.0, 10.0, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = 5.0; // would be at 102 m in one second
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!((m.vx as f64 - 3.0).abs() < 0.05, "{}", m.vx);
+        assert_eq!(m.vy, 0.0);
+        assert_eq!(c[0].limit, "max_radius_m");
+    }
+
+    #[test]
+    fn velocity_at_the_fence_keeps_only_the_inward_component() {
+        let e = engine_at(100.5, 0.0, 10.0, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        // Outward: fully stopped.
+        sp.vx = 3.0;
+        sp.vy = 1.0;
+        let (m, _) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(m.vx.abs() < 1e-6 && m.vy.abs() < 1e-6);
+        // Tangential: stopped, so the vehicle cannot spiral outward.
+        sp.vx = 0.0;
+        sp.vy = 3.0;
+        let (m, _) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(m.vx.abs() < 1e-3 && m.vy.abs() < 1e-3);
+        // Straight back toward home: untouched.
+        sp.vx = -3.0;
+        sp.vy = 0.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn velocity_well_inside_the_fence_is_untouched() {
+        let e = engine_at(50.0, 0.0, 10.0, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = 5.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn body_frame_velocity_is_fenced_in_world_frame() {
+        // 98 m north of home facing east: "right" points south, toward home.
+        let e = engine_at(98.0, 0.0, 10.0, 9_000);
+        let mut sp = local(VEL_ONLY, frame::BODY_NED);
+        sp.vy = 4.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+        // "Left" points north, out of the fence: scaled to stop at 100 m.
+        sp.vy = -4.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!((m.vy as f64 + 2.0).abs() < 0.05, "{}", m.vy);
+        assert!(m.vx.abs() < 1e-3);
+        assert_eq!(c[0].limit, "max_radius_m");
+    }
+
+    #[test]
+    fn body_frame_velocity_without_heading_is_bounded_in_every_direction() {
+        let e = engine_at(98.0, 0.0, 10.0, u16::MAX);
+        let mut sp = local(VEL_ONLY, frame::BODY_OFFSET_NED);
+        sp.vx = 4.0;
+        let (m, _) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!((m.vx as f64 - 2.0).abs() < 0.05);
+        sp.vx = 1.5;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn fence_velocity_geometry() {
+        // No change when the horizon stays inside.
+        assert_eq!(fence_velocity((0.0, 0.0), (5.0, 0.0), 100.0, 1.0), None);
+        // Crossing chord that ends inside is allowed.
+        assert_eq!(fence_velocity((99.0, 0.0), (-5.0, 3.0), 100.0, 1.0), None);
+        // Scale so the endpoint lands on the circle.
+        let (vn, ve) = fence_velocity((60.0, 0.0), (0.0, 100.0), 100.0, 1.0).unwrap();
+        assert!(vn.abs() < 1e-9 && (ve - 80.0).abs() < 1e-6);
+        // Outside the circle heading further out: stopped.
+        assert_eq!(
+            fence_velocity((0.0, 120.0), (1.0, 2.0), 100.0, 1.0),
+            Some((0.0, 0.0))
+        );
+        // Outside heading obliquely in but not reaching the circle: radial only.
+        let (vn, ve) = fence_velocity((0.0, 120.0), (3.0, -1.0), 100.0, 1.0).unwrap();
+        assert!(vn.abs() < 1e-9 && (ve + 1.0).abs() < 1e-9);
+    }
+
+    // ---- type mask and numeric hygiene ------------------------------------
+
+    #[test]
+    fn unsupported_type_masks_are_denied() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let cases: [(u16, &str); 6] = [
+            (0x0DC6, "partial_axis_mask"),                 // x used, y z ignored
+            (0x0DE7, "partial_axis_mask"),                 // some velocity axes
+            (0x0C07, "acceleration_setpoint_unsupported"), // vel + acc
+            (0x0D87, "acceleration_setpoint_unsupported"), // partial acc
+            (0x0FC7, "force_setpoint_unsupported"),
+            (0x0DFF, "empty_setpoint"),
+        ];
+        for (mask, code) in cases {
+            let sp = local(mask, frame::LOCAL_NED);
+            assert_eq!(
+                denied(e.evaluate_local_setpoint(&sp, 1000)),
+                code,
+                "mask {mask:#06x}"
+            );
+            let g = global(mask, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, 10.0);
+            assert_eq!(
+                denied(e.evaluate_global_setpoint(&g, 1000)),
+                code,
+                "mask {mask:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_finite_values_are_denied() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = f32::NAN;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "non_finite_value"
+        );
+        sp.vx = f32::INFINITY;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "non_finite_value"
+        );
+        let mut sp = local(POS_ONLY, frame::LOCAL_OFFSET_NED);
+        sp.z = f32::NEG_INFINITY;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "non_finite_value"
+        );
+        let mut sp = local(VEL_YAWRATE, frame::LOCAL_NED);
+        sp.yaw_rate = f32::NAN;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "non_finite_value"
+        );
+        let mut g = global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, f32::NAN);
+        assert_eq!(
+            denied(e.evaluate_global_setpoint(&g, 1000)),
+            "non_finite_value"
+        );
+        // NaN in an ignored field is not the policy's business.
+        g.alt = 10.0;
+        g.vx = f32::NAN;
+        assert_eq!(e.evaluate_global_setpoint(&g, 1000), Verdict::Allow);
+    }
+
+    #[test]
+    fn position_and_velocity_setpoint_gets_both_checks() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        let mut sp = local(0x0DC0, frame::LOCAL_OFFSET_NED);
+        sp.x = 10.0;
+        sp.z = -50.0;
+        sp.vx = 9.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        assert!(near(m.z as f64, -20.0) && near(m.vx as f64, 5.0));
+        assert_eq!(c.len(), 2);
+        sp.x = 500.0;
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 1000)),
+            "geofence_radius"
+        );
+    }
+
+    // ---- commands ----------------------------------------------------------
+
+    fn req(command: u16, params: [f32; 7]) -> CommandRequest {
+        CommandRequest {
+            command,
+            params,
+            frame: None,
+        }
+    }
+
+    fn cmd_denied(v: CommandVerdict) -> &'static str {
+        match v {
+            CommandVerdict::Deny(d) => d.code,
+            other => panic!("expected deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dangerous_commands_are_blocked_even_if_allowlisted() {
+        let mut cfg = test_config();
+        // Force them into the allowlist to prove the block list wins.
+        cfg.commands.allow.extend([207, 183, 181, 246]);
+        let e = PolicyEngine::new(cfg);
+        for (id, _) in BLOCKED_COMMANDS {
+            assert_eq!(
+                cmd_denied(e.evaluate_command(&req(*id, [1.0; 7]), 0)),
+                "dangerous_command_blocked",
+                "cmd {id}"
+            );
+            assert_eq!(
+                e.classify_command(*id).unwrap_err().code,
+                "dangerous_command_blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn commands_outside_the_allowlist_are_denied() {
+        let e = engine_at(0.0, 0.0, 0.0, 0);
+        // 400 is supported but not in the test allowlist. 192 and 16 are
+        // motion commands with no validator. 31010 is a user command.
+        for id in [400u16, 192, 16, 178, 31010, 0, u16::MAX] {
+            assert_eq!(
+                cmd_denied(e.evaluate_command(&req(id, [0.0; 7]), 1000)),
+                "command_not_allowlisted",
+                "cmd {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn allowlisted_command_without_validator_is_denied() {
+        let mut cfg = test_config();
+        cfg.commands.allow.push(192);
+        let e = PolicyEngine::new(cfg);
+        assert_eq!(
+            cmd_denied(e.evaluate_command(&req(192, [0.0; 7]), 0)),
+            "command_unsupported"
+        );
+    }
+
+    #[test]
+    fn command_classes() {
+        let e = PolicyEngine::new(test_config());
+        assert_eq!(e.classify_command(22), Ok(CommandClass::Control));
+        assert_eq!(e.classify_command(176), Ok(CommandClass::Control));
+        assert_eq!(e.classify_command(512), Ok(CommandClass::Telemetry));
+        assert_eq!(e.classify_command(511), Ok(CommandClass::Telemetry));
+    }
+
+    #[test]
+    fn takeoff_altitude_is_clamped_to_the_envelope() {
+        let e = engine_at(0.0, 0.0, 0.0, 0);
+        let mut p = [0.0f32; 7];
+        p[6] = 120.0;
+        match e.evaluate_command(&req(22, p), 1000) {
+            CommandVerdict::Clamped(out, c) => {
+                assert_eq!(out[6], 30.0);
+                assert_eq!(c[0].limit, "max_alt_m");
+            }
+            other => panic!("{other:?}"),
+        }
+        p[6] = 0.5;
+        match e.evaluate_command(&req(22, p), 1000) {
+            CommandVerdict::Clamped(out, c) => {
+                assert_eq!(out[6], 2.0);
+                assert_eq!(c[0].limit, "min_alt_m");
+            }
+            other => panic!("{other:?}"),
+        }
+        p[6] = 10.0;
+        assert_eq!(e.evaluate_command(&req(22, p), 1000), CommandVerdict::Allow);
+        p[6] = f32::NAN;
+        assert_eq!(
+            cmd_denied(e.evaluate_command(&req(22, p), 1000)),
+            "non_finite_value"
+        );
+    }
+
+    #[test]
+    fn takeoff_needs_telemetry_and_a_relative_frame() {
+        let e = PolicyEngine::new(test_config());
+        let mut p = [0.0f32; 7];
+        p[6] = 10.0;
+        assert_eq!(
+            cmd_denied(e.evaluate_command(&req(22, p), 0)),
+            "telemetry_stale"
+        );
+
+        let e = engine_at(0.0, 0.0, 0.0, 0);
+        let mut r = req(22, p);
+        r.frame = Some(frame::GLOBAL);
+        assert_eq!(
+            cmd_denied(e.evaluate_command(&r, 1000)),
+            "takeoff_frame_unsupported"
+        );
+        r.frame = Some(frame::GLOBAL_RELATIVE_ALT_INT);
+        assert_eq!(e.evaluate_command(&r, 1000), CommandVerdict::Allow);
+    }
+
+    #[test]
+    fn land_and_rtl_are_allowed_without_telemetry() {
+        let e = PolicyEngine::new(test_config());
+        assert_eq!(
+            e.evaluate_command(&req(21, [0.0; 7]), 0),
+            CommandVerdict::Allow
+        );
+        assert_eq!(
+            e.evaluate_command(&req(20, [0.0; 7]), 0),
+            CommandVerdict::Allow
+        );
+    }
+
+    #[test]
+    fn set_mode_is_restricted_to_allowed_custom_modes() {
+        let e = PolicyEngine::new(test_config());
+        let mode = |base: f32, custom: f32| {
+            let mut p = [0.0f32; 7];
+            p[0] = base;
+            p[1] = custom;
+            e.evaluate_command(&req(176, p), 0)
+        };
+        for ok in [4.0, 5.0, 6.0, 9.0, 17.0] {
+            assert_eq!(mode(1.0, ok), CommandVerdict::Allow);
+        }
+        // STABILIZE, ACRO, ALT_HOLD, AUTO, FLIP, GUIDED_NOGPS.
+        for bad in [0.0, 1.0, 2.0, 3.0, 14.0, 20.0, 4.5, -1.0, f32::NAN] {
+            assert_eq!(cmd_denied(mode(1.0, bad)), "mode_not_allowed", "mode {bad}");
+        }
+        // base_mode other than exactly "custom mode enabled" can arm or flip
+        // the safety switch on ArduPilot.
+        for base in [0.0, 81.0, 129.0, 209.0] {
+            assert_eq!(cmd_denied(mode(base, 4.0)), "base_mode_must_be_custom");
+        }
+    }
+
+    #[test]
+    fn forced_arm_and_disarm_are_denied() {
+        let mut cfg = test_config();
+        cfg.commands.allow.push(400);
+        let e = PolicyEngine::new(cfg);
+        let arm = |p1: f32, p2: f32| {
+            let mut p = [0.0f32; 7];
+            p[0] = p1;
+            p[1] = p2;
+            e.evaluate_command(&req(400, p), 0)
+        };
+        assert_eq!(arm(1.0, 0.0), CommandVerdict::Allow);
+        assert_eq!(arm(0.0, 0.0), CommandVerdict::Allow);
+        assert_eq!(cmd_denied(arm(1.0, 2989.0)), "forced_arm_disarm");
+        assert_eq!(cmd_denied(arm(0.0, 21196.0)), "forced_arm_disarm");
+        assert_eq!(cmd_denied(arm(2.0, 0.0)), "invalid_arm_request");
+        assert_eq!(e.classify_command(400), Ok(CommandClass::Control));
+    }
+
+    #[test]
+    fn condition_yaw_rate_is_clamped() {
+        let e = PolicyEngine::new(test_config());
+        let mut p = [0.0f32; 7];
+        p[0] = 90.0;
+        p[1] = 200.0;
+        match e.evaluate_command(&req(115, p), 0) {
+            CommandVerdict::Clamped(out, _) => {
+                assert!((out[1] as f64 - 1.0f64.to_degrees()).abs() < 1e-3);
+                assert_eq!(out[0], 90.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        p[1] = 30.0;
+        assert_eq!(e.evaluate_command(&req(115, p), 0), CommandVerdict::Allow);
+        p[1] = f32::NAN;
+        assert_eq!(
+            cmd_denied(e.evaluate_command(&req(115, p), 0)),
+            "non_finite_value"
+        );
+    }
+
+    #[test]
+    fn change_speed_is_clamped_per_speed_type() {
+        let mut cfg = test_config();
+        cfg.commands.allow.push(178);
+        let e = PolicyEngine::new(cfg);
+        let speed = |kind: f32, v: f32| {
+            let mut p = [0.0f32; 7];
+            p[0] = kind;
+            p[1] = v;
+            e.evaluate_command(&req(178, p), 0)
+        };
+        for (kind, limit) in [(0.0, 5.0), (1.0, 5.0), (2.0, 2.0), (3.0, 1.5)] {
+            match speed(kind, 40.0) {
+                CommandVerdict::Clamped(out, _) => assert_eq!(out[1], limit),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(speed(kind, 1.0), CommandVerdict::Allow);
+        }
+        assert_eq!(cmd_denied(speed(7.0, 1.0)), "speed_type_unsupported");
+        assert_eq!(cmd_denied(speed(1.0, f32::NAN)), "non_finite_value");
+    }
+
+    #[test]
+    fn companion_cannot_starve_supervisor_telemetry() {
+        let e = PolicyEngine::new(test_config());
+        let interval = |msg: f32, us: f32| {
+            let mut p = [0.0f32; 7];
+            p[0] = msg;
+            p[1] = us;
+            e.evaluate_command(&req(511, p), 0)
+        };
+        for msg in [0.0, 32.0, 33.0] {
+            assert_eq!(cmd_denied(interval(msg, -1.0)), "protected_stream_interval");
+            assert_eq!(cmd_denied(interval(msg, 0.0)), "protected_stream_interval");
+            assert_eq!(
+                cmd_denied(interval(msg, 2_000_000.0)),
+                "protected_stream_interval"
+            );
+            assert_eq!(
+                cmd_denied(interval(msg, f32::NAN)),
+                "protected_stream_interval"
+            );
+            assert_eq!(interval(msg, 100_000.0), CommandVerdict::Allow);
+        }
+        // Other streams are the companion's to manage.
+        assert_eq!(interval(30.0, -1.0), CommandVerdict::Allow);
+        assert_eq!(cmd_denied(interval(f32::NAN, 1.0)), "invalid_message_id");
+        // REQUEST_MESSAGE is read-only.
+        assert_eq!(
+            e.evaluate_command(&req(512, [242.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0),
+            CommandVerdict::Allow
+        );
+    }
+
+    // ---- PARAM_SET and passthrough ----------------------------------------
+
+    #[test]
+    fn param_set_is_denied_by_default() {
+        let e = PolicyEngine::new(test_config());
+        assert_eq!(
+            e.evaluate_param_set("WPNAV_SPEED").unwrap_err().code,
+            "param_set_disabled"
+        );
+    }
+
+    #[test]
+    fn param_set_allowlist_is_enforced() {
+        let mut cfg = test_config();
+        cfg.commands.allow_param_set = true;
+        cfg.commands.param_allowlist = vec!["WPNAV_SPEED".into()];
+        let e = PolicyEngine::new(cfg.clone());
+        assert!(e.evaluate_param_set("WPNAV_SPEED").is_ok());
+        assert_eq!(
+            e.evaluate_param_set("FENCE_ENABLE").unwrap_err().code,
+            "param_not_allowlisted"
+        );
+        assert_eq!(
+            e.evaluate_param_set("WPNAV_SPEED_UP").unwrap_err().code,
+            "param_not_allowlisted"
+        );
+        // With an empty allowlist every parameter is writable.
+        cfg.commands.param_allowlist.clear();
+        let e = PolicyEngine::new(cfg);
+        assert!(e.evaluate_param_set("FENCE_ENABLE").is_ok());
+    }
+
+    #[test]
+    fn passthrough_list_is_exact() {
+        let e = PolicyEngine::new(test_config());
+        assert!(e.message_passthrough(21));
+        assert!(e.message_passthrough(111));
+        for id in [11u32, 39, 69, 70, 73, 82, 110, 126] {
+            assert!(!e.message_passthrough(id), "msg {id}");
+        }
+    }
+}

@@ -1,0 +1,806 @@
+//! TOML configuration loading and validation.
+//!
+//! The motion envelope has no defaults: every limit in `[limits]` must be
+//! written down by the operator. Unknown keys are rejected so that a typo in
+//! a safety setting is a startup error instead of a silently ignored line.
+
+use crate::audit::{RingConfig, MIN_FILE_BYTES};
+use crate::guard::GuardConfig;
+use crate::log::{parse_level, Level};
+use crate::mavlink_v2::msg_info;
+use crate::policy::{
+    cmd, is_blocked_command, parse_command, supported_command, CommandRules, Limits, PolicyConfig,
+    DEFAULT_PASSTHROUGH, NEVER_PASSTHROUGH,
+};
+use crate::supervisor::SupervisorConfig;
+use crate::transport::Endpoint;
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+/// Commands allowed when `[commands] allow` is not given.
+pub const DEFAULT_ALLOW: &[u16] = &[
+    cmd::NAV_TAKEOFF,
+    cmd::NAV_LAND,
+    cmd::NAV_RETURN_TO_LAUNCH,
+    cmd::DO_SET_MODE,
+    cmd::CONDITION_YAW,
+    cmd::REQUEST_MESSAGE,
+    cmd::SET_MESSAGE_INTERVAL,
+];
+
+/// ArduCopter modes a companion may request by default: GUIDED, LOITER, RTL,
+/// LAND, BRAKE.
+pub const DEFAULT_ALLOWED_MODES: &[u32] = &[4, 5, 6, 9, 17];
+
+/// Configuration error with a message suitable for the operator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError(msg.into()))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    link: RawLink,
+    #[serde(default)]
+    identity: RawIdentity,
+    limits: RawLimits,
+    #[serde(default)]
+    commands: RawCommands,
+    #[serde(default)]
+    watchdog: RawWatchdog,
+    #[serde(default)]
+    telemetry: RawTelemetry,
+    audit: RawAudit,
+    #[serde(default)]
+    log: RawLog,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLink {
+    fc: String,
+    companion: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawIdentity {
+    vehicle_sysid: u8,
+    vehicle_compid: u8,
+    guard_sysid: u8,
+    guard_compid: u8,
+    emit_heartbeat: bool,
+}
+
+impl Default for RawIdentity {
+    fn default() -> Self {
+        RawIdentity {
+            vehicle_sysid: 1,
+            vehicle_compid: 1,
+            guard_sysid: 1,
+            guard_compid: 194,
+            emit_heartbeat: true,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawLimits {
+    min_alt_m: f64,
+    max_alt_m: f64,
+    max_radius_m: f64,
+    max_horiz_speed_mps: f64,
+    max_climb_rate_mps: f64,
+    max_descent_rate_mps: f64,
+    max_yaw_rate_rad_s: f64,
+    #[serde(default = "yes")]
+    require_valid_telemetry: bool,
+    #[serde(default = "default_telemetry_timeout")]
+    telemetry_timeout_ms: u64,
+    #[serde(default)]
+    allow_absolute_alt_frames: bool,
+    #[serde(default = "yes")]
+    allow_position_targets: bool,
+    #[serde(default = "default_horizon")]
+    velocity_horizon_s: f64,
+}
+
+fn yes() -> bool {
+    true
+}
+fn default_telemetry_timeout() -> u64 {
+    1500
+}
+fn default_horizon() -> f64 {
+    1.0
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CommandRef {
+    Id(u16),
+    Name(String),
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct RawCommands {
+    allow: Option<Vec<CommandRef>>,
+    allowed_modes: Option<Vec<u32>>,
+    allow_param_set: bool,
+    param_allowlist: Vec<String>,
+    passthrough_msg_ids: Option<Vec<u32>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawWatchdog {
+    companion_heartbeat_timeout_ms: u64,
+    watchdog_fallback_mode: u32,
+    retry_interval_ms: u64,
+    vehicle_heartbeat_timeout_ms: u64,
+    guided_mode: u32,
+    companion_sysid: Option<u8>,
+    companion_compid: Option<u8>,
+}
+
+impl Default for RawWatchdog {
+    fn default() -> Self {
+        RawWatchdog {
+            companion_heartbeat_timeout_ms: 500,
+            watchdog_fallback_mode: 5,
+            retry_interval_ms: 1000,
+            vehicle_heartbeat_timeout_ms: 3000,
+            guided_mode: 4,
+            companion_sysid: None,
+            companion_compid: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct RawTelemetry {
+    request_streams: bool,
+    position_rate_hz: f32,
+    heartbeat_rate_hz: f32,
+}
+
+impl Default for RawTelemetry {
+    fn default() -> Self {
+        RawTelemetry {
+            request_streams: true,
+            position_rate_hz: 10.0,
+            heartbeat_rate_hz: 5.0,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawAudit {
+    dir: PathBuf,
+    #[serde(default = "default_file_bytes")]
+    max_file_bytes: u64,
+    #[serde(default = "default_files")]
+    max_files: u32,
+    #[serde(default = "default_sync")]
+    sync_interval_ms: u64,
+    #[serde(default = "default_coalesce")]
+    coalesce_window_ms: u64,
+    #[serde(default = "yes")]
+    log_allowed: bool,
+    #[serde(default = "default_stats")]
+    stats_interval_s: u64,
+}
+
+fn default_file_bytes() -> u64 {
+    8 * 1024 * 1024
+}
+fn default_files() -> u32 {
+    4
+}
+fn default_sync() -> u64 {
+    1000
+}
+fn default_coalesce() -> u64 {
+    1000
+}
+fn default_stats() -> u64 {
+    60
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields, default)]
+struct RawLog {
+    level: Option<String>,
+}
+
+/// Validated daemon configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    /// Flight controller endpoint.
+    pub fc: Endpoint,
+    /// Companion endpoints.
+    pub companions: Vec<Endpoint>,
+    /// Routing core settings.
+    pub guard: GuardConfig,
+    /// Audit ring settings.
+    pub audit: RingConfig,
+    /// Log verbosity.
+    pub log_level: Level,
+}
+
+fn positive(name: &str, v: f64) -> Result<(), ConfigError> {
+    if v.is_finite() && v > 0.0 {
+        Ok(())
+    } else {
+        err(format!(
+            "[limits] {name} must be a positive number, got {v}"
+        ))
+    }
+}
+
+impl Config {
+    /// Read and validate a configuration file.
+    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError(format!("cannot read {}: {e}", path.display())))?;
+        Config::from_toml(&text)
+    }
+
+    /// Parse and validate configuration text.
+    pub fn from_toml(text: &str) -> Result<Config, ConfigError> {
+        let raw: RawConfig =
+            toml::from_str(text).map_err(|e| ConfigError(format!("invalid configuration: {e}")))?;
+
+        // ---- links --------------------------------------------------------
+        let fc: Endpoint = raw
+            .link
+            .fc
+            .parse()
+            .map_err(|e| ConfigError(format!("[link] fc: {e}")))?;
+        if matches!(fc, Endpoint::TcpListen { .. }) {
+            return err("[link] fc cannot be a tcp-listen endpoint");
+        }
+        if raw.link.companion.is_empty() {
+            return err("[link] companion needs at least one endpoint");
+        }
+        let mut companions = Vec::new();
+        for s in &raw.link.companion {
+            let ep: Endpoint = s
+                .parse()
+                .map_err(|e| ConfigError(format!("[link] companion: {e}")))?;
+            if ep == fc {
+                return err(format!("[link] companion endpoint {s} is the same as fc"));
+            }
+            companions.push(ep);
+        }
+
+        // ---- identity -----------------------------------------------------
+        let idn = &raw.identity;
+        if idn.vehicle_sysid == 0 || idn.vehicle_compid == 0 {
+            return err("[identity] vehicle_sysid and vehicle_compid must be non-zero");
+        }
+        if idn.guard_sysid == 0 || idn.guard_compid == 0 {
+            return err("[identity] guard_sysid and guard_compid must be non-zero");
+        }
+        if idn.guard_sysid == idn.vehicle_sysid && idn.guard_compid == idn.vehicle_compid {
+            return err(
+                "[identity] the guard must not use the autopilot's system and component id",
+            );
+        }
+
+        // ---- limits -------------------------------------------------------
+        let l = &raw.limits;
+        if !(l.min_alt_m.is_finite() && l.min_alt_m >= 0.0) {
+            return err(format!(
+                "[limits] min_alt_m must be >= 0, got {}",
+                l.min_alt_m
+            ));
+        }
+        if !(l.max_alt_m.is_finite() && l.max_alt_m > l.min_alt_m) {
+            return err(format!(
+                "[limits] max_alt_m ({}) must be greater than min_alt_m ({})",
+                l.max_alt_m, l.min_alt_m
+            ));
+        }
+        positive("max_radius_m", l.max_radius_m)?;
+        positive("max_horiz_speed_mps", l.max_horiz_speed_mps)?;
+        positive("max_climb_rate_mps", l.max_climb_rate_mps)?;
+        positive("max_descent_rate_mps", l.max_descent_rate_mps)?;
+        positive("max_yaw_rate_rad_s", l.max_yaw_rate_rad_s)?;
+        if !(l.velocity_horizon_s.is_finite() && (0.1..=10.0).contains(&l.velocity_horizon_s)) {
+            return err(format!(
+                "[limits] velocity_horizon_s must be between 0.1 and 10, got {}",
+                l.velocity_horizon_s
+            ));
+        }
+        if l.telemetry_timeout_ms < 100 {
+            return err("[limits] telemetry_timeout_ms must be at least 100");
+        }
+
+        // ---- commands -----------------------------------------------------
+        let c = &raw.commands;
+        let mut allow = Vec::new();
+        match &c.allow {
+            None => allow.extend_from_slice(DEFAULT_ALLOW),
+            Some(list) => {
+                for item in list {
+                    let id = match item {
+                        CommandRef::Id(n) => *n,
+                        CommandRef::Name(s) => parse_command(s).ok_or_else(|| {
+                            ConfigError(format!("[commands] allow: unknown command '{s}'"))
+                        })?,
+                    };
+                    if is_blocked_command(id) {
+                        return err(format!(
+                            "[commands] allow: MAV_CMD {id} is on the dangerous-command block list and cannot be allowlisted"
+                        ));
+                    }
+                    if supported_command(id).is_none() {
+                        return err(format!(
+                            "[commands] allow: MAV_CMD {id} has no validator in this build and cannot be allowlisted"
+                        ));
+                    }
+                    if !allow.contains(&id) {
+                        allow.push(id);
+                    }
+                }
+            }
+        }
+        let passthrough = match &c.passthrough_msg_ids {
+            None => DEFAULT_PASSTHROUGH.to_vec(),
+            Some(ids) => {
+                for id in ids {
+                    if let Some((_, name)) = NEVER_PASSTHROUGH.iter().find(|(n, _)| n == id) {
+                        return err(format!(
+                            "[commands] passthrough_msg_ids: {name} ({id}) is a control path and cannot be passed through"
+                        ));
+                    }
+                    if msg_info(*id).is_none() {
+                        return err(format!(
+                            "[commands] passthrough_msg_ids: message id {id} is not in the dialect table"
+                        ));
+                    }
+                }
+                ids.clone()
+            }
+        };
+        for name in &c.param_allowlist {
+            if name.is_empty() || name.len() > 16 {
+                return err(format!(
+                    "[commands] param_allowlist: '{name}' is not a valid parameter name"
+                ));
+            }
+        }
+        if !c.allow_param_set && !c.param_allowlist.is_empty() {
+            return err("[commands] param_allowlist is set but allow_param_set is false");
+        }
+
+        // ---- watchdog -----------------------------------------------------
+        let w = &raw.watchdog;
+        if w.companion_heartbeat_timeout_ms < 50 {
+            return err("[watchdog] companion_heartbeat_timeout_ms must be at least 50");
+        }
+        if w.retry_interval_ms < 100 {
+            return err("[watchdog] retry_interval_ms must be at least 100");
+        }
+        if w.watchdog_fallback_mode == w.guided_mode {
+            return err("[watchdog] watchdog_fallback_mode must differ from guided_mode");
+        }
+
+        // ---- telemetry ----------------------------------------------------
+        let t = &raw.telemetry;
+        for (name, hz) in [
+            ("position_rate_hz", t.position_rate_hz),
+            ("heartbeat_rate_hz", t.heartbeat_rate_hz),
+        ] {
+            if !(hz.is_finite() && (1.0..=50.0).contains(&hz)) {
+                return err(format!(
+                    "[telemetry] {name} must be between 1 and 50, got {hz}"
+                ));
+            }
+        }
+        if t.request_streams {
+            if 2000.0 / t.position_rate_hz as f64 > l.telemetry_timeout_ms as f64 {
+                return err(
+                    "[limits] telemetry_timeout_ms must cover at least two position intervals at [telemetry] position_rate_hz",
+                );
+            }
+            if 2000.0 / t.heartbeat_rate_hz as f64 > w.vehicle_heartbeat_timeout_ms as f64 {
+                return err(
+                    "[watchdog] vehicle_heartbeat_timeout_ms must cover at least two heartbeat intervals at [telemetry] heartbeat_rate_hz",
+                );
+            }
+        }
+        if w.vehicle_heartbeat_timeout_ms < 1000 {
+            return err("[watchdog] vehicle_heartbeat_timeout_ms must be at least 1000");
+        }
+
+        // ---- audit --------------------------------------------------------
+        let a = &raw.audit;
+        if a.max_file_bytes < MIN_FILE_BYTES {
+            return err(format!(
+                "[audit] max_file_bytes must be at least {MIN_FILE_BYTES}"
+            ));
+        }
+        if a.max_files == 0 {
+            return err("[audit] max_files must be at least 1");
+        }
+        if a.dir.as_os_str().is_empty() {
+            return err("[audit] dir must not be empty");
+        }
+
+        let log_level = match &raw.log.level {
+            None => Level::Info,
+            Some(s) => parse_level(s).ok_or_else(|| {
+                ConfigError(format!(
+                    "[log] level '{s}' is not error, warn, info or debug"
+                ))
+            })?,
+        };
+
+        Ok(Config {
+            fc,
+            companions,
+            guard: GuardConfig {
+                policy: PolicyConfig {
+                    limits: Limits {
+                        min_alt_m: l.min_alt_m,
+                        max_alt_m: l.max_alt_m,
+                        max_radius_m: l.max_radius_m,
+                        max_horiz_speed_mps: l.max_horiz_speed_mps,
+                        max_climb_rate_mps: l.max_climb_rate_mps,
+                        max_descent_rate_mps: l.max_descent_rate_mps,
+                        max_yaw_rate_rad_s: l.max_yaw_rate_rad_s,
+                        require_valid_telemetry: l.require_valid_telemetry,
+                        telemetry_timeout_ms: l.telemetry_timeout_ms,
+                        allow_absolute_alt_frames: l.allow_absolute_alt_frames,
+                        allow_position_targets: l.allow_position_targets,
+                        velocity_horizon_s: l.velocity_horizon_s,
+                    },
+                    commands: CommandRules {
+                        allow,
+                        allowed_modes: c
+                            .allowed_modes
+                            .clone()
+                            .unwrap_or_else(|| DEFAULT_ALLOWED_MODES.to_vec()),
+                        allow_param_set: c.allow_param_set,
+                        param_allowlist: c.param_allowlist.clone(),
+                        passthrough_msg_ids: passthrough,
+                    },
+                },
+                supervisor: SupervisorConfig {
+                    companion_heartbeat_timeout_ms: w.companion_heartbeat_timeout_ms,
+                    vehicle_heartbeat_timeout_ms: w.vehicle_heartbeat_timeout_ms,
+                    guided_mode: w.guided_mode,
+                    fallback_mode: w.watchdog_fallback_mode,
+                    retry_interval_ms: w.retry_interval_ms,
+                    vehicle_sysid: idn.vehicle_sysid,
+                    vehicle_compid: idn.vehicle_compid,
+                    companion_sysid: w.companion_sysid,
+                    companion_compid: w.companion_compid,
+                },
+                guard_sysid: idn.guard_sysid,
+                guard_compid: idn.guard_compid,
+                emit_heartbeat: idn.emit_heartbeat,
+                request_streams: t.request_streams,
+                position_rate_hz: t.position_rate_hz,
+                heartbeat_rate_hz: t.heartbeat_rate_hz,
+                log_allowed: a.log_allowed,
+                coalesce_window_ms: a.coalesce_window_ms,
+                stats_interval_ms: a.stats_interval_s.saturating_mul(1000),
+            },
+            audit: RingConfig {
+                dir: a.dir.clone(),
+                max_file_bytes: a.max_file_bytes,
+                max_files: a.max_files,
+                sync_interval_ms: a.sync_interval_ms,
+            },
+            log_level,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MINIMAL: &str = r#"
+[link]
+fc = "tcp://127.0.0.1:5760"
+companion = ["tcp-listen://127.0.0.1:5770"]
+
+[limits]
+min_alt_m = 2.0
+max_alt_m = 30.0
+max_radius_m = 100.0
+max_horiz_speed_mps = 5.0
+max_climb_rate_mps = 2.0
+max_descent_rate_mps = 1.5
+max_yaw_rate_rad_s = 1.0
+
+[audit]
+dir = "audit"
+"#;
+
+    fn with(extra: &str) -> Result<Config, ConfigError> {
+        Config::from_toml(&format!("{MINIMAL}\n{extra}"))
+    }
+
+    fn replaced(from: &str, to: &str) -> Result<Config, ConfigError> {
+        assert!(MINIMAL.contains(from), "fixture does not contain {from}");
+        Config::from_toml(&MINIMAL.replace(from, to))
+    }
+
+    fn error_of(r: Result<Config, ConfigError>) -> String {
+        r.expect_err("config should be rejected").0
+    }
+
+    #[test]
+    fn minimal_config_gets_documented_defaults() {
+        let c = Config::from_toml(MINIMAL).unwrap();
+        assert_eq!(
+            c.fc,
+            Endpoint::Tcp {
+                addr: "127.0.0.1:5760".into()
+            }
+        );
+        assert_eq!(c.companions.len(), 1);
+        let g = &c.guard;
+        assert_eq!(g.supervisor.companion_heartbeat_timeout_ms, 500);
+        assert_eq!(g.supervisor.fallback_mode, 5);
+        assert_eq!(g.supervisor.guided_mode, 4);
+        assert_eq!(
+            (g.supervisor.vehicle_sysid, g.supervisor.vehicle_compid),
+            (1, 1)
+        );
+        assert_eq!((g.guard_sysid, g.guard_compid), (1, 194));
+        assert!(!g.policy.commands.allow_param_set);
+        assert!(g.policy.limits.require_valid_telemetry);
+        assert!(!g.policy.limits.allow_absolute_alt_frames);
+        assert!(g.policy.limits.allow_position_targets);
+        assert_eq!(g.policy.commands.allow, DEFAULT_ALLOW);
+        assert_eq!(g.policy.commands.allowed_modes, DEFAULT_ALLOWED_MODES);
+        assert_eq!(g.policy.commands.passthrough_msg_ids, DEFAULT_PASSTHROUGH);
+        assert_eq!(c.audit.max_files, 4);
+        assert_eq!(c.audit.max_file_bytes, 8 * 1024 * 1024);
+        assert_eq!(c.log_level, Level::Info);
+    }
+
+    #[test]
+    fn shipped_x500_config_is_valid() {
+        let text = include_str!("../config/x500_v2.toml");
+        let c = Config::from_toml(text).unwrap();
+        assert!(matches!(c.fc, Endpoint::Serial { baud: 921_600, .. }));
+        let lim = &c.guard.policy.limits;
+        assert!(lim.min_alt_m < lim.max_alt_m);
+        assert!(lim.require_valid_telemetry);
+        assert!(!c.guard.policy.commands.allow_param_set);
+        assert_eq!(c.guard.supervisor.companion_heartbeat_timeout_ms, 500);
+        assert_eq!(c.guard.supervisor.fallback_mode, 5);
+        assert!(c
+            .guard
+            .policy
+            .commands
+            .allow
+            .contains(&cmd::COMPONENT_ARM_DISARM));
+        // Companion endpoints must stay on loopback in the shipped config.
+        for ep in &c.companions {
+            assert!(ep.to_string().contains("127.0.0.1"), "{ep}");
+        }
+    }
+
+    #[test]
+    fn limits_have_no_defaults() {
+        for key in [
+            "min_alt_m",
+            "max_alt_m",
+            "max_radius_m",
+            "max_horiz_speed_mps",
+            "max_climb_rate_mps",
+            "max_descent_rate_mps",
+            "max_yaw_rate_rad_s",
+        ] {
+            let text: String = MINIMAL
+                .lines()
+                .filter(|l| !l.starts_with(key))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let e = error_of(Config::from_toml(&text));
+            assert!(e.contains(key), "{key}: {e}");
+        }
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(error_of(with("[limits2]\nx = 1")).contains("limits2"));
+        assert!(error_of(replaced(
+            "max_alt_m = 30.0",
+            "max_alt_m = 30.0\nmax_altitude = 9"
+        ))
+        .contains("max_altitude"));
+        assert!(error_of(with("[watchdog]\ntimeout = 5")).contains("timeout"));
+    }
+
+    #[test]
+    fn nonsensical_limits_are_rejected() {
+        assert!(error_of(replaced("max_alt_m = 30.0", "max_alt_m = 1.0")).contains("max_alt_m"));
+        assert!(error_of(replaced("min_alt_m = 2.0", "min_alt_m = -1.0")).contains("min_alt_m"));
+        assert!(
+            error_of(replaced("max_radius_m = 100.0", "max_radius_m = 0.0"))
+                .contains("max_radius_m")
+        );
+        assert!(error_of(replaced(
+            "max_horiz_speed_mps = 5.0",
+            "max_horiz_speed_mps = -5.0"
+        ))
+        .contains("max_horiz_speed_mps"));
+        assert!(error_of(replaced(
+            "max_yaw_rate_rad_s = 1.0",
+            "max_yaw_rate_rad_s = nan"
+        ))
+        .contains("max_yaw_rate_rad_s"));
+        assert!(error_of(replaced(
+            "max_yaw_rate_rad_s = 1.0",
+            "max_yaw_rate_rad_s = 1.0\nvelocity_horizon_s = 0.0"
+        ))
+        .contains("velocity_horizon_s"));
+    }
+
+    #[test]
+    fn command_allowlist_accepts_names_and_numbers() {
+        let c = with(
+            "[commands]\nallow = [\"NAV_TAKEOFF\", \"MAV_CMD_NAV_LAND\", 400, \"request_message\"]",
+        )
+        .unwrap();
+        assert_eq!(c.guard.policy.commands.allow, vec![22, 21, 400, 512]);
+    }
+
+    #[test]
+    fn dangerous_or_unvalidated_commands_cannot_be_allowlisted() {
+        for bad in [
+            "\"DO_FENCE_ENABLE\"",
+            "183",
+            "\"DO_SET_RELAY\"",
+            "246",
+            "\"FLASH_BOOTLOADER\"",
+        ] {
+            let e = error_of(with(&format!("[commands]\nallow = [{bad}]")));
+            assert!(e.contains("block list"), "{bad}: {e}");
+        }
+        // DO_REPOSITION and NAV_WAYPOINT carry position targets that no
+        // validator checks.
+        for bad in ["192", "16"] {
+            let e = error_of(with(&format!("[commands]\nallow = [{bad}]")));
+            assert!(e.contains("no validator"), "{bad}: {e}");
+        }
+        assert!(
+            error_of(with("[commands]\nallow = [\"FLY_TO_THE_MOON\"]")).contains("unknown command")
+        );
+    }
+
+    #[test]
+    fn control_messages_cannot_be_passed_through() {
+        for id in [11, 23, 69, 70, 73, 76, 82, 84, 86, 110] {
+            let e = error_of(with(&format!("[commands]\npassthrough_msg_ids = [{id}]")));
+            assert!(e.contains("control path"), "{id}: {e}");
+        }
+        assert!(
+            error_of(with("[commands]\npassthrough_msg_ids = [16777000]"))
+                .contains("dialect table")
+        );
+        let c = with("[commands]\npassthrough_msg_ids = [21, 20]").unwrap();
+        assert_eq!(c.guard.policy.commands.passthrough_msg_ids, vec![21, 20]);
+    }
+
+    #[test]
+    fn param_allowlist_requires_allow_param_set() {
+        assert!(
+            error_of(with("[commands]\nparam_allowlist = [\"WPNAV_SPEED\"]"))
+                .contains("allow_param_set")
+        );
+        let c = with("[commands]\nallow_param_set = true\nparam_allowlist = [\"WPNAV_SPEED\"]")
+            .unwrap();
+        assert!(c.guard.policy.commands.allow_param_set);
+        assert!(error_of(with(
+            "[commands]\nallow_param_set = true\nparam_allowlist = [\"THIS_NAME_IS_TOO_LONG\"]"
+        ))
+        .contains("valid parameter"));
+    }
+
+    #[test]
+    fn identity_and_watchdog_are_validated() {
+        assert!(
+            error_of(with("[identity]\nguard_sysid = 1\nguard_compid = 1")).contains("autopilot")
+        );
+        assert!(error_of(with("[identity]\nguard_compid = 0")).contains("non-zero"));
+        assert!(error_of(with("[watchdog]\nwatchdog_fallback_mode = 4")).contains("differ"));
+        assert!(
+            error_of(with("[watchdog]\ncompanion_heartbeat_timeout_ms = 5"))
+                .contains("at least 50")
+        );
+        assert!(
+            error_of(with("[watchdog]\nvehicle_heartbeat_timeout_ms = 300")).contains("heartbeat")
+        );
+        let c = with("[watchdog]\ncompanion_sysid = 245\ncompanion_compid = 191\nwatchdog_fallback_mode = 17").unwrap();
+        assert_eq!(c.guard.supervisor.companion_sysid, Some(245));
+        assert_eq!(c.guard.supervisor.companion_compid, Some(191));
+        assert_eq!(c.guard.supervisor.fallback_mode, 17);
+    }
+
+    #[test]
+    fn telemetry_rates_must_keep_timeouts_meaningful() {
+        assert!(
+            error_of(with("[telemetry]\nposition_rate_hz = 1")).contains("telemetry_timeout_ms")
+        );
+        assert!(error_of(with("[telemetry]\nposition_rate_hz = 0")).contains("position_rate_hz"));
+        assert!(
+            error_of(with("[telemetry]\nheartbeat_rate_hz = 500")).contains("heartbeat_rate_hz")
+        );
+        assert!(with("[telemetry]\nrequest_streams = false\nposition_rate_hz = 1").is_ok());
+    }
+
+    #[test]
+    fn links_are_validated() {
+        assert!(error_of(replaced(
+            "tcp://127.0.0.1:5760",
+            "tcp-listen://127.0.0.1:5760"
+        ))
+        .contains("tcp-listen"));
+        assert!(
+            error_of(replaced("tcp://127.0.0.1:5760", "carrier-pigeon://x")).contains("scheme")
+        );
+        assert!(
+            error_of(replaced("[\"tcp-listen://127.0.0.1:5770\"]", "[]")).contains("at least one")
+        );
+        assert!(error_of(replaced(
+            "[\"tcp-listen://127.0.0.1:5770\"]",
+            "[\"tcp://127.0.0.1:5760\"]"
+        ))
+        .contains("same as fc"));
+        let c = replaced(
+            "[\"tcp-listen://127.0.0.1:5770\"]",
+            "[\"tcp-listen://127.0.0.1:5770\", \"udp://127.0.0.1:14550\"]",
+        )
+        .unwrap();
+        assert_eq!(c.companions.len(), 2);
+    }
+
+    #[test]
+    fn audit_settings_are_validated() {
+        assert!(error_of(replaced(
+            "dir = \"audit\"",
+            "dir = \"audit\"\nmax_file_bytes = 10"
+        ))
+        .contains("max_file_bytes"));
+        assert!(error_of(replaced(
+            "dir = \"audit\"",
+            "dir = \"audit\"\nmax_files = 0"
+        ))
+        .contains("max_files"));
+        assert!(error_of(replaced("dir = \"audit\"", "dir = \"\"")).contains("dir"));
+        assert!(error_of(with("[log]\nlevel = \"shout\"")).contains("level"));
+        let c = with("[log]\nlevel = \"debug\"").unwrap();
+        assert_eq!(c.log_level, Level::Debug);
+    }
+
+    #[test]
+    fn missing_file_is_a_clear_error() {
+        let e = Config::load(Path::new("/nonexistent/mavguard.toml")).unwrap_err();
+        assert!(e.0.contains("cannot read"));
+    }
+}

@@ -1,0 +1,884 @@
+//! Companion heartbeat watchdog and pilot override yield.
+//!
+//! A deterministic state machine. It reads no clock: every entry point takes
+//! a monotonic timestamp in milliseconds. It performs no I/O: it returns
+//! [`Action`] values that the caller turns into MAVLink frames and audit
+//! records.
+//!
+//! Control authority model:
+//!
+//! * The companion may steer the vehicle only while the autopilot reports the
+//!   configured guided mode (ArduCopter GUIDED, custom_mode 4) and the
+//!   companion heartbeat is fresh. That is the [`State::Active`] state.
+//! * The moment the autopilot reports any other mode the supervisor enters
+//!   [`State::YieldedToPilot`]. Only a mode change back to guided, which the
+//!   companion itself cannot request while yielded, restores authority.
+//! * If the companion heartbeat stalls while the vehicle is armed in guided
+//!   mode the supervisor trips: it stops the vehicle, commands the fallback
+//!   mode and stays in [`State::WatchdogTripped`] until the vehicle has left
+//!   guided mode and later returned to it with a live companion.
+
+use crate::messages::{Heartbeat, MAV_AUTOPILOT_INVALID, MAV_TYPE_GCS};
+
+/// Supervisor configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupervisorConfig {
+    /// Companion heartbeat age that trips the watchdog, milliseconds.
+    pub companion_heartbeat_timeout_ms: u64,
+    /// Autopilot heartbeat age after which vehicle state is unknown.
+    pub vehicle_heartbeat_timeout_ms: u64,
+    /// Custom mode in which the companion may hold control (GUIDED = 4).
+    pub guided_mode: u32,
+    /// Custom mode commanded when the watchdog trips (LOITER = 5).
+    pub fallback_mode: u32,
+    /// Interval between fallback retries while still in guided mode.
+    pub retry_interval_ms: u64,
+    /// System id of the autopilot.
+    pub vehicle_sysid: u8,
+    /// Component id of the autopilot.
+    pub vehicle_compid: u8,
+    /// When set, only heartbeats from this system id feed the watchdog.
+    pub companion_sysid: Option<u8>,
+    /// When set, only heartbeats from this component id feed the watchdog.
+    pub companion_compid: Option<u8>,
+}
+
+/// Control authority state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// No current autopilot heartbeat: mode and arming are unknown.
+    AwaitingVehicle,
+    /// Vehicle in guided mode, companion may command it.
+    Active,
+    /// Vehicle in a pilot mode, companion control is blocked.
+    YieldedToPilot,
+    /// Companion heartbeat was lost in flight, fallback commanded.
+    WatchdogTripped,
+}
+
+impl State {
+    /// Stable identifier used in audit records and the guard heartbeat.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            State::AwaitingVehicle => "AWAITING_VEHICLE",
+            State::Active => "ACTIVE",
+            State::YieldedToPilot => "YIELDED_TO_PILOT",
+            State::WatchdogTripped => "WATCHDOG_TRIPPED",
+        }
+    }
+
+    /// Numeric code published in the guard heartbeat custom_mode field.
+    pub fn code(&self) -> u32 {
+        match self {
+            State::AwaitingVehicle => 0,
+            State::Active => 1,
+            State::YieldedToPilot => 2,
+            State::WatchdogTripped => 3,
+        }
+    }
+}
+
+/// Something the supervisor observed or decided.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// First usable autopilot heartbeat (or first after a silence).
+    VehicleSeen {
+        /// Reported custom mode.
+        mode: u32,
+        /// Reported arming state.
+        armed: bool,
+    },
+    /// Autopilot heartbeat went silent.
+    VehicleLost {
+        /// Time since the last heartbeat.
+        silent_ms: u64,
+    },
+    /// Vehicle armed.
+    Armed,
+    /// Vehicle disarmed.
+    Disarmed,
+    /// Vehicle left guided mode while the companion held control.
+    PilotOverride {
+        /// Mode before the change.
+        from_mode: u32,
+        /// Mode after the change.
+        to_mode: u32,
+        /// True when a companion mode request explains the change.
+        companion_requested: bool,
+    },
+    /// Watchdog fired or retried.
+    WatchdogTrip {
+        /// Age of the last companion heartbeat (or time since start).
+        stale_ms: u64,
+        /// 1 for the trip itself, higher for retries.
+        attempt: u32,
+        /// Mode being commanded.
+        fallback_mode: u32,
+    },
+    /// Vehicle left guided mode after a trip.
+    FallbackConfirmed {
+        /// Mode the vehicle is now in.
+        mode: u32,
+        /// Time from the trip to this heartbeat.
+        latency_ms: u64,
+    },
+    /// Companion control authority restored.
+    ControlRestored {
+        /// Why control came back.
+        reason: &'static str,
+    },
+}
+
+/// Output of the state machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Send a zero-velocity setpoint to the autopilot.
+    SendZeroVelocity,
+    /// Command the autopilot into this custom mode.
+    SendFallbackMode(u32),
+    /// Record this event.
+    Report(Event),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Vehicle {
+    mode: u32,
+    armed: bool,
+    last_hb_ms: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Trip {
+    at_ms: u64,
+    last_action_ms: u64,
+    attempts: u32,
+    left_guided: bool,
+}
+
+/// The watchdog and override state machine.
+#[derive(Debug, Clone)]
+pub struct Supervisor {
+    cfg: SupervisorConfig,
+    state: State,
+    vehicle: Option<Vehicle>,
+    companion_last_hb_ms: Option<u64>,
+    start_ms: u64,
+    trip: Option<Trip>,
+    companion_mode_request: Option<(u32, u64)>,
+}
+
+/// Window in which a guided-mode exit is attributed to a companion request.
+const COMPANION_REQUEST_WINDOW_MS: u64 = 3000;
+
+impl Supervisor {
+    /// Create a supervisor. `now_ms` starts the companion heartbeat grace
+    /// period: a companion that has never been heard counts as stale only
+    /// once a full timeout has elapsed.
+    pub fn new(cfg: SupervisorConfig, now_ms: u64) -> Self {
+        Supervisor {
+            cfg,
+            state: State::AwaitingVehicle,
+            vehicle: None,
+            companion_last_hb_ms: None,
+            start_ms: now_ms,
+            trip: None,
+            companion_mode_request: None,
+        }
+    }
+
+    /// Current control authority state.
+    pub fn state(&self) -> State {
+        self.state
+    }
+
+    /// Last reported autopilot custom mode.
+    pub fn vehicle_mode(&self) -> Option<u32> {
+        self.vehicle.map(|v| v.mode)
+    }
+
+    /// Last reported arming state.
+    pub fn vehicle_armed(&self) -> bool {
+        self.vehicle.is_some_and(|v| v.armed)
+    }
+
+    /// True when the given source is the configured autopilot.
+    pub fn is_vehicle(&self, sysid: u8, compid: u8) -> bool {
+        sysid == self.cfg.vehicle_sysid && compid == self.cfg.vehicle_compid
+    }
+
+    /// Age of the newest companion heartbeat, or time since start when none
+    /// has been received.
+    pub fn companion_age_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.companion_last_hb_ms.unwrap_or(self.start_ms))
+    }
+
+    /// True when the companion heartbeat is older than the timeout.
+    pub fn companion_stale(&self, now_ms: u64) -> bool {
+        self.companion_age_ms(now_ms) > self.cfg.companion_heartbeat_timeout_ms
+    }
+
+    /// Decide whether a companion control request may proceed right now.
+    /// Returns the reason code when it may not.
+    pub fn gate_control(&self, now_ms: u64) -> Result<(), &'static str> {
+        match self.state {
+            State::AwaitingVehicle => Err("vehicle_state_unknown"),
+            State::YieldedToPilot => Err("yielded_to_pilot"),
+            State::WatchdogTripped => Err("watchdog_tripped"),
+            State::Active => {
+                if self.companion_stale(now_ms) {
+                    Err("companion_heartbeat_stale")
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    /// Record that a companion mode-changing command was just forwarded, so
+    /// that the resulting guided-mode exit is attributed correctly.
+    pub fn note_companion_mode_request(&mut self, mode: u32, now_ms: u64) {
+        self.companion_mode_request = Some((mode, now_ms));
+    }
+
+    /// Feed a HEARTBEAT received on the companion side.
+    pub fn on_companion_heartbeat(&mut self, sysid: u8, compid: u8, now_ms: u64) -> Vec<Action> {
+        if self.cfg.companion_sysid.is_some_and(|s| s != sysid)
+            || self.cfg.companion_compid.is_some_and(|c| c != compid)
+        {
+            return Vec::new();
+        }
+        // A companion can never speak for the autopilot.
+        if self.is_vehicle(sysid, compid) {
+            return Vec::new();
+        }
+        self.companion_last_hb_ms = Some(now_ms);
+        let mut actions = Vec::new();
+        self.evaluate(now_ms, &mut actions);
+        actions
+    }
+
+    /// Feed a HEARTBEAT received on the flight controller link.
+    ///
+    /// Only heartbeats from the configured autopilot system and component are
+    /// used. Heartbeats of ground stations, gimbals or companions that the
+    /// autopilot routes onto this link can therefore not spoof vehicle state.
+    pub fn on_vehicle_heartbeat(
+        &mut self,
+        sysid: u8,
+        compid: u8,
+        hb: &Heartbeat,
+        now_ms: u64,
+    ) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if !self.is_vehicle(sysid, compid)
+            || hb.autopilot == MAV_AUTOPILOT_INVALID
+            || hb.mav_type == MAV_TYPE_GCS
+        {
+            return actions;
+        }
+        let prev = self.vehicle;
+        let now = Vehicle {
+            mode: hb.custom_mode,
+            armed: hb.armed(),
+            last_hb_ms: now_ms,
+        };
+        self.vehicle = Some(now);
+        let guided = now.mode == self.cfg.guided_mode;
+
+        match prev {
+            Some(p) if self.state != State::AwaitingVehicle => {
+                if p.armed != now.armed {
+                    actions.push(Action::Report(if now.armed {
+                        Event::Armed
+                    } else {
+                        Event::Disarmed
+                    }));
+                }
+            }
+            _ => {
+                if now.armed {
+                    actions.push(Action::Report(Event::Armed));
+                }
+            }
+        }
+
+        match self.state {
+            State::AwaitingVehicle => {
+                actions.push(Action::Report(Event::VehicleSeen {
+                    mode: now.mode,
+                    armed: now.armed,
+                }));
+                // A trip that was pending when the autopilot went silent stays
+                // latched: only leaving and re-entering guided clears it.
+                self.state = match self.trip.as_mut() {
+                    Some(trip) => {
+                        if !guided {
+                            trip.left_guided = true;
+                        }
+                        State::WatchdogTripped
+                    }
+                    None if guided => State::Active,
+                    None => State::YieldedToPilot,
+                };
+            }
+            State::Active => {
+                if !guided {
+                    let companion_requested = matches!(
+                        self.companion_mode_request,
+                        Some((m, t)) if m == now.mode
+                            && now_ms.saturating_sub(t) <= COMPANION_REQUEST_WINDOW_MS
+                    );
+                    self.state = State::YieldedToPilot;
+                    actions.push(Action::Report(Event::PilotOverride {
+                        from_mode: prev.map_or(self.cfg.guided_mode, |p| p.mode),
+                        to_mode: now.mode,
+                        companion_requested,
+                    }));
+                }
+            }
+            State::YieldedToPilot => {
+                if guided {
+                    self.state = State::Active;
+                    actions.push(Action::Report(Event::ControlRestored {
+                        reason: "vehicle_returned_to_guided",
+                    }));
+                }
+            }
+            State::WatchdogTripped => {
+                if !guided {
+                    if let Some(trip) = self.trip.as_mut() {
+                        if !trip.left_guided {
+                            trip.left_guided = true;
+                            actions.push(Action::Report(Event::FallbackConfirmed {
+                                mode: now.mode,
+                                latency_ms: now_ms.saturating_sub(trip.at_ms),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+        self.evaluate(now_ms, &mut actions);
+        actions
+    }
+
+    /// Advance time. Call this at least every few tens of milliseconds.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if let Some(v) = self.vehicle {
+            let silent = now_ms.saturating_sub(v.last_hb_ms);
+            if self.state != State::AwaitingVehicle
+                && silent > self.cfg.vehicle_heartbeat_timeout_ms
+            {
+                self.state = State::AwaitingVehicle;
+                actions.push(Action::Report(Event::VehicleLost { silent_ms: silent }));
+            }
+        }
+        self.evaluate(now_ms, &mut actions);
+        actions
+    }
+
+    fn fire(&mut self, now_ms: u64, attempt: u32, actions: &mut Vec<Action>) {
+        actions.push(Action::SendZeroVelocity);
+        actions.push(Action::SendFallbackMode(self.cfg.fallback_mode));
+        actions.push(Action::Report(Event::WatchdogTrip {
+            stale_ms: self.companion_age_ms(now_ms),
+            attempt,
+            fallback_mode: self.cfg.fallback_mode,
+        }));
+    }
+
+    fn trip(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        self.state = State::WatchdogTripped;
+        self.trip = Some(Trip {
+            at_ms: now_ms,
+            last_action_ms: now_ms,
+            attempts: 1,
+            left_guided: false,
+        });
+        self.fire(now_ms, 1, actions);
+    }
+
+    fn restore(&mut self, reason: &'static str, actions: &mut Vec<Action>) {
+        self.state = State::Active;
+        self.trip = None;
+        actions.push(Action::Report(Event::ControlRestored { reason }));
+    }
+
+    fn evaluate(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        let Some(v) = self.vehicle else {
+            return;
+        };
+        let guided = v.mode == self.cfg.guided_mode;
+        let stale = self.companion_stale(now_ms);
+        match self.state {
+            State::AwaitingVehicle | State::YieldedToPilot => {}
+            State::Active => {
+                if guided && v.armed && stale {
+                    self.trip(now_ms, actions);
+                }
+            }
+            State::WatchdogTripped => {
+                let Some(trip) = self.trip else {
+                    // Unreachable by construction. Recover to the safe side.
+                    self.trip(now_ms, actions);
+                    return;
+                };
+                if !guided {
+                    return;
+                }
+                if trip.left_guided {
+                    // The vehicle went to a pilot mode and has now been
+                    // switched back to guided.
+                    if !stale {
+                        self.restore("companion_recovered_and_vehicle_guided", actions);
+                    } else if v.armed {
+                        self.trip(now_ms, actions);
+                    }
+                } else if v.armed {
+                    // Still in guided: the fallback has not taken effect.
+                    if now_ms.saturating_sub(trip.last_action_ms) >= self.cfg.retry_interval_ms {
+                        let attempt = trip.attempts + 1;
+                        self.trip = Some(Trip {
+                            last_action_ms: now_ms,
+                            attempts: attempt,
+                            ..trip
+                        });
+                        self.fire(now_ms, attempt, actions);
+                    }
+                } else if !stale {
+                    // Disarmed on the ground without ever leaving guided.
+                    self.restore("vehicle_disarmed_and_companion_recovered", actions);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn test_config() -> SupervisorConfig {
+        SupervisorConfig {
+            companion_heartbeat_timeout_ms: 500,
+            vehicle_heartbeat_timeout_ms: 3000,
+            guided_mode: 4,
+            fallback_mode: 5,
+            retry_interval_ms: 1000,
+            vehicle_sysid: 1,
+            vehicle_compid: 1,
+            companion_sysid: None,
+            companion_compid: None,
+        }
+    }
+
+    pub(crate) fn hb(mode: u32, armed: bool) -> Heartbeat {
+        Heartbeat {
+            custom_mode: mode,
+            mav_type: 2,
+            autopilot: 3,
+            base_mode: 0x51 | if armed { 0x80 } else { 0 },
+            system_status: 4,
+            mavlink_version: 3,
+        }
+    }
+
+    fn events(actions: &[Action]) -> Vec<&Event> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Report(e) => Some(e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn has_trip(actions: &[Action]) -> bool {
+        actions.contains(&Action::SendZeroVelocity)
+            && actions.contains(&Action::SendFallbackMode(5))
+            && events(actions)
+                .iter()
+                .any(|e| matches!(e, Event::WatchdogTrip { .. }))
+    }
+
+    /// Supervisor that is Active, armed and flying with a live companion.
+    fn flying(now: u64) -> Supervisor {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, now);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), now);
+        assert_eq!(s.state(), State::Active);
+        s
+    }
+
+    #[test]
+    fn starts_blocked_until_vehicle_heartbeat() {
+        let mut s = Supervisor::new(test_config(), 0);
+        assert_eq!(s.state(), State::AwaitingVehicle);
+        assert_eq!(s.gate_control(0), Err("vehicle_state_unknown"));
+        s.on_companion_heartbeat(255, 190, 10);
+        assert_eq!(s.gate_control(10), Err("vehicle_state_unknown"));
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, false), 20);
+        assert!(matches!(
+            events(&a)[0],
+            Event::VehicleSeen {
+                mode: 4,
+                armed: false
+            }
+        ));
+        assert_eq!(s.state(), State::Active);
+        assert_eq!(s.gate_control(20), Ok(()));
+    }
+
+    #[test]
+    fn vehicle_in_pilot_mode_at_startup_is_yielded() {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 10);
+        s.on_vehicle_heartbeat(1, 1, &hb(0, false), 20);
+        assert_eq!(s.state(), State::YieldedToPilot);
+        assert_eq!(s.gate_control(20), Err("yielded_to_pilot"));
+    }
+
+    #[test]
+    fn foreign_heartbeats_cannot_spoof_vehicle_state() {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 0);
+        assert_eq!(s.state(), State::YieldedToPilot);
+        // Ground station, wrong component, wrong system, non-autopilot
+        // component on the right ids: all ignored.
+        let gcs = Heartbeat {
+            mav_type: MAV_TYPE_GCS,
+            ..hb(4, true)
+        };
+        let periph = Heartbeat {
+            autopilot: MAV_AUTOPILOT_INVALID,
+            ..hb(4, true)
+        };
+        assert!(s
+            .on_vehicle_heartbeat(255, 190, &hb(4, true), 10)
+            .is_empty());
+        assert!(s.on_vehicle_heartbeat(1, 191, &hb(4, true), 10).is_empty());
+        assert!(s.on_vehicle_heartbeat(2, 1, &hb(4, true), 10).is_empty());
+        assert!(s.on_vehicle_heartbeat(1, 1, &gcs, 10).is_empty());
+        assert!(s.on_vehicle_heartbeat(1, 1, &periph, 10).is_empty());
+        assert_eq!(s.state(), State::YieldedToPilot);
+        assert_eq!(s.vehicle_mode(), Some(5));
+    }
+
+    #[test]
+    fn companion_heartbeat_with_vehicle_identity_is_ignored() {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(1, 1, 400);
+        assert_eq!(s.companion_age_ms(600), 600);
+    }
+
+    #[test]
+    fn companion_filter_restricts_watchdog_source() {
+        let mut cfg = test_config();
+        cfg.companion_sysid = Some(245);
+        cfg.companion_compid = Some(191);
+        let mut s = Supervisor::new(cfg, 0);
+        s.on_companion_heartbeat(255, 190, 100);
+        s.on_companion_heartbeat(245, 190, 100);
+        assert_eq!(s.companion_age_ms(600), 600);
+        s.on_companion_heartbeat(245, 191, 400);
+        assert_eq!(s.companion_age_ms(600), 200);
+    }
+
+    #[test]
+    fn watchdog_trips_exactly_after_timeout_when_armed_in_guided() {
+        let mut s = flying(1000);
+        assert!(
+            s.tick(1500).is_empty(),
+            "exactly at the timeout is still fresh"
+        );
+        assert_eq!(s.gate_control(1500), Ok(()));
+        let a = s.tick(1501);
+        assert!(has_trip(&a));
+        assert_eq!(
+            a,
+            vec![
+                Action::SendZeroVelocity,
+                Action::SendFallbackMode(5),
+                Action::Report(Event::WatchdogTrip {
+                    stale_ms: 501,
+                    attempt: 1,
+                    fallback_mode: 5
+                }),
+            ]
+        );
+        assert_eq!(s.state(), State::WatchdogTripped);
+        assert_eq!(s.gate_control(1501), Err("watchdog_tripped"));
+    }
+
+    #[test]
+    fn heartbeats_keep_the_watchdog_quiet() {
+        let mut s = flying(0);
+        for t in (200..=10_000).step_by(200) {
+            assert!(s.on_companion_heartbeat(255, 190, t).is_empty());
+            assert!(s.tick(t + 100).is_empty());
+            if t % 1000 == 0 {
+                assert!(s.on_vehicle_heartbeat(1, 1, &hb(4, true), t).is_empty());
+            }
+        }
+        assert_eq!(s.state(), State::Active);
+    }
+
+    #[test]
+    fn watchdog_does_not_trip_when_disarmed_but_control_is_gated() {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 4000);
+        assert!(s.tick(5000).is_empty());
+        assert_eq!(s.state(), State::Active);
+        assert_eq!(s.gate_control(5000), Err("companion_heartbeat_stale"));
+    }
+
+    #[test]
+    fn watchdog_does_not_trip_outside_guided() {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 4000);
+        assert!(s.tick(5000).is_empty());
+        assert_eq!(s.state(), State::YieldedToPilot);
+    }
+
+    #[test]
+    fn never_seen_companion_trips_after_grace_period() {
+        let mut s = Supervisor::new(test_config(), 1000);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1100);
+        assert!(!has_trip(&a), "within the startup grace period");
+        assert!(has_trip(&s.tick(1501)));
+    }
+
+    #[test]
+    fn fallback_is_retried_until_the_vehicle_leaves_guided() {
+        let mut s = flying(0);
+        assert!(has_trip(&s.tick(501)));
+        assert!(s.tick(1000).is_empty());
+        let a = s.tick(1501);
+        assert!(matches!(
+            events(&a)[0],
+            Event::WatchdogTrip { attempt: 2, .. }
+        ));
+        assert!(has_trip(&a));
+        // Heartbeat recovery alone does not cancel the fallback or unblock.
+        s.on_companion_heartbeat(255, 190, 1600);
+        assert_eq!(s.gate_control(1600), Err("watchdog_tripped"));
+        let a = s.tick(2501);
+        assert!(matches!(
+            events(&a)[0],
+            Event::WatchdogTrip { attempt: 3, .. }
+        ));
+        // The autopilot reports LOITER: retries stop.
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(5, true), 2600);
+        assert_eq!(
+            events(&a),
+            vec![&Event::FallbackConfirmed {
+                mode: 5,
+                latency_ms: 2099
+            }]
+        );
+        assert!(s.tick(3500).is_empty());
+        assert_eq!(s.state(), State::WatchdogTripped);
+    }
+
+    #[test]
+    fn trip_stays_latched_across_a_vehicle_link_outage() {
+        let mut s = flying(0);
+        s.tick(501);
+        let a = s.tick(4000);
+        assert!(events(&a).contains(&&Event::VehicleLost { silent_ms: 4000 }));
+        assert_eq!(s.state(), State::AwaitingVehicle);
+        // The link returns with the vehicle still in guided and the
+        // companion alive again: the trip has not been cleared by a pilot.
+        s.on_companion_heartbeat(255, 190, 5000);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 5000);
+        assert_eq!(s.state(), State::WatchdogTripped);
+        assert_eq!(s.gate_control(5000), Err("watchdog_tripped"));
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 5200);
+        s.on_companion_heartbeat(255, 190, 5300);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 5400);
+        assert_eq!(s.state(), State::Active);
+    }
+
+    #[test]
+    fn trip_clears_only_after_recovery_and_return_to_guided() {
+        let mut s = flying(0);
+        s.tick(501);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 700);
+        // Companion comes back while the vehicle is in LOITER: still blocked.
+        s.on_companion_heartbeat(255, 190, 800);
+        assert_eq!(s.state(), State::WatchdogTripped);
+        assert_eq!(s.gate_control(800), Err("watchdog_tripped"));
+        // Pilot switches back to GUIDED with a live companion: restored.
+        s.on_companion_heartbeat(255, 190, 1000);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1100);
+        assert_eq!(
+            events(&a),
+            vec![&Event::ControlRestored {
+                reason: "companion_recovered_and_vehicle_guided"
+            }]
+        );
+        assert_eq!(s.state(), State::Active);
+        assert_eq!(s.gate_control(1100), Ok(()));
+    }
+
+    #[test]
+    fn returning_to_guided_with_dead_companion_trips_again() {
+        let mut s = flying(0);
+        s.tick(501);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 700);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3000);
+        assert!(has_trip(&a));
+        assert!(matches!(
+            events(&a)[0],
+            Event::WatchdogTrip { attempt: 1, .. }
+        ));
+        assert_eq!(s.state(), State::WatchdogTripped);
+    }
+
+    #[test]
+    fn entering_guided_from_yield_with_dead_companion_trips_immediately() {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 100);
+        assert_eq!(s.state(), State::YieldedToPilot);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 2000);
+        assert!(has_trip(&a));
+        assert_eq!(s.state(), State::WatchdogTripped);
+    }
+
+    #[test]
+    fn tripped_on_ground_recovers_when_disarmed_and_companion_back() {
+        let mut s = flying(0);
+        s.tick(501);
+        // Autopilot refused the fallback and then disarmed, still in guided.
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 900);
+        assert_eq!(s.state(), State::WatchdogTripped);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 4500);
+        assert!(s.tick(5000).is_empty(), "no retries while disarmed");
+        let a = s.on_companion_heartbeat(255, 190, 5100);
+        assert_eq!(
+            events(&a),
+            vec![&Event::ControlRestored {
+                reason: "vehicle_disarmed_and_companion_recovered"
+            }]
+        );
+        assert_eq!(s.state(), State::Active);
+    }
+
+    #[test]
+    fn leaving_guided_yields_to_pilot_immediately() {
+        let pilot_modes = [0u32, 2, 5, 6, 9, 16, 17, 21];
+        for mode in pilot_modes {
+            let mut s = flying(0);
+            let a = s.on_vehicle_heartbeat(1, 1, &hb(mode, true), 100);
+            assert_eq!(
+                a,
+                vec![Action::Report(Event::PilotOverride {
+                    from_mode: 4,
+                    to_mode: mode,
+                    companion_requested: false
+                })],
+                "mode {mode}"
+            );
+            assert_eq!(s.state(), State::YieldedToPilot);
+            assert_eq!(s.gate_control(100), Err("yielded_to_pilot"));
+        }
+    }
+
+    #[test]
+    fn yield_persists_across_pilot_modes_until_guided() {
+        let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 100);
+        for (i, mode) in [2u32, 0, 6, 5].iter().enumerate() {
+            let t = 200 + i as u64 * 100;
+            s.on_companion_heartbeat(255, 190, t);
+            assert!(s.on_vehicle_heartbeat(1, 1, &hb(*mode, true), t).is_empty());
+            assert_eq!(s.gate_control(t), Err("yielded_to_pilot"));
+        }
+        s.on_companion_heartbeat(255, 190, 900);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 900);
+        assert_eq!(
+            events(&a),
+            vec![&Event::ControlRestored {
+                reason: "vehicle_returned_to_guided"
+            }]
+        );
+        assert_eq!(s.gate_control(900), Ok(()));
+    }
+
+    #[test]
+    fn companion_requested_mode_change_is_attributed() {
+        let mut s = flying(0);
+        s.note_companion_mode_request(9, 50);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(9, true), 400);
+        assert_eq!(
+            events(&a),
+            vec![&Event::PilotOverride {
+                from_mode: 4,
+                to_mode: 9,
+                companion_requested: true
+            }]
+        );
+        // A stale request or a different mode is not attributed.
+        let mut s = flying(0);
+        s.note_companion_mode_request(9, 50);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(5, true), 400);
+        assert!(matches!(
+            events(&a)[0],
+            Event::PilotOverride {
+                companion_requested: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn vehicle_heartbeat_loss_blocks_control_and_recovers() {
+        let mut s = flying(0);
+        s.on_companion_heartbeat(255, 190, 2900);
+        assert!(s.tick(3000).is_empty());
+        s.on_companion_heartbeat(255, 190, 3000);
+        let a = s.tick(3001);
+        assert_eq!(events(&a), vec![&Event::VehicleLost { silent_ms: 3001 }]);
+        assert_eq!(s.state(), State::AwaitingVehicle);
+        assert_eq!(s.gate_control(3001), Err("vehicle_state_unknown"));
+        s.on_companion_heartbeat(255, 190, 4000);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 4000);
+        assert!(events(&a).iter().any(|e| matches!(
+            e,
+            Event::VehicleSeen {
+                mode: 4,
+                armed: true
+            }
+        )));
+        assert_eq!(s.state(), State::Active);
+    }
+
+    #[test]
+    fn arming_edges_are_reported() {
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, false), 0);
+        assert!(!events(&a).contains(&&Event::Armed));
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 100);
+        assert_eq!(events(&a), vec![&Event::Armed]);
+        assert!(s.vehicle_armed());
+        s.on_companion_heartbeat(255, 190, 150);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, false), 200);
+        assert_eq!(events(&a), vec![&Event::Disarmed]);
+    }
+
+    #[test]
+    fn state_codes_are_stable() {
+        assert_eq!(State::AwaitingVehicle.code(), 0);
+        assert_eq!(State::Active.code(), 1);
+        assert_eq!(State::YieldedToPilot.code(), 2);
+        assert_eq!(State::WatchdogTripped.code(), 3);
+        assert_eq!(State::YieldedToPilot.as_str(), "YIELDED_TO_PILOT");
+    }
+}

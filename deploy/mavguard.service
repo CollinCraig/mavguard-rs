@@ -1,0 +1,92 @@
+# mavguard: MAVLink safety supervisor
+#
+# Target: Raspberry Pi 5, 64-bit Raspberry Pi OS (aarch64), Pixhawk 6C TELEM2
+# on the primary UART.
+#
+# Install:
+#   sudo install -m 0755 mavguard /usr/local/bin/mavguard
+#   sudo useradd --system --no-create-home --shell /usr/sbin/nologin \
+#        --groups dialout mavguard
+#   sudo install -d -m 0755 /etc/mavguard
+#   sudo install -m 0644 config/x500_v2.toml /etc/mavguard/mavguard.toml
+#   sudo install -m 0644 deploy/mavguard.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now mavguard
+#
+# If the flight controller is on a different device, change DeviceAllow below
+# to match the [link] fc setting in the configuration file.
+
+[Unit]
+Description=mavguard MAVLink safety supervisor
+Documentation=https://github.com/CollinCraig/mavguard-rs
+After=local-fs.target
+# Keep restarting forever: a supervisor that gives up is worse than one that
+# retries. The companion stays cut off from the autopilot while it is down.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/bin/mavguard --config /etc/mavguard/mavguard.toml --check
+ExecStart=/usr/local/bin/mavguard --config /etc/mavguard/mavguard.toml
+Restart=always
+RestartSec=1
+TimeoutStopSec=5
+KillSignal=SIGTERM
+
+User=mavguard
+Group=mavguard
+SupplementaryGroups=dialout
+UMask=0027
+
+# Audit ring: /var/log/mavguard, created and owned by systemd.
+LogsDirectory=mavguard
+LogsDirectoryMode=0750
+
+# Scheduling: the watchdog deadline is 500 ms, so the daemon does not need a
+# realtime class, only priority over background work.
+Nice=-10
+OOMScoreAdjust=-900
+MemoryMax=64M
+TasksMax=16
+
+# Filesystem
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# Devices: only the flight controller UART
+DevicePolicy=closed
+DeviceAllow=/dev/ttyAMA0 rw
+
+# Network: companion endpoints live on loopback. Widen IPAddressAllow only if
+# the configuration really binds a non-loopback address.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# Privileges
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+
+# Kernel surface
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

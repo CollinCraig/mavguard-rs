@@ -1,0 +1,21 @@
+# Build output
+/target/
+**/*.rs.bk
+
+# ArduPilot SITL scratch files
+eeprom.bin
+mav.parm
+mav.tlog
+mav.tlog.raw
+logs/
+terrain/
+*.jsonl
+*.tlog
+*.BIN
+
+# Editor and OS noise
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

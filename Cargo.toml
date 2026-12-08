@@ -1,0 +1,32 @@
+[package]
+name = "mavguard-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "MAVLink v2 safety supervisor that sits between a flight controller and untrusted companion software"
+repository = "https://github.com/CollinCraig/mavguard-rs"
+readme = "README.md"
+keywords = ["mavlink", "ardupilot", "safety", "drone", "uav"]
+categories = ["aerospace", "embedded", "network-programming"]
+
+[lib]
+name = "mavguard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mavguard"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
+tokio-serial = { version = "5.4", default-features = false }
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

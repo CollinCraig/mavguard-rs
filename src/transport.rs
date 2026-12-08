@@ -1,0 +1,913 @@
+//! Byte transports for the flight controller and companion links.
+//!
+//! Supported endpoint URLs:
+//!
+//! | URL                         | Meaning                                              |
+//! |-----------------------------|------------------------------------------------------|
+//! | `serial://PATH[:BAUD]`      | UART, 8N1, no flow control (default 921600 baud)     |
+//! | `tcp://HOST:PORT`           | TCP client, reconnects with backoff                  |
+//! | `tcp-listen://HOST:PORT`    | TCP server, several clients, each may reconnect      |
+//! | `udp://HOST:PORT`           | UDP bind, peers are learned from received datagrams  |
+//! | `udpout://HOST:PORT`        | UDP to a fixed remote peer                           |
+//!
+//! Every link runs in its own task and talks to the daemon through bounded
+//! channels. Each remote party is identified by a [`PeerId`] so that replies
+//! such as a denial `COMMAND_ACK` go back to the client that sent the request
+//! and to nobody else.
+//!
+//! Outbound data queued while a link is disconnected is discarded, never
+//! replayed: a setpoint that was valid a second ago must not be delivered
+//! after a reconnect.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::mpsc;
+use tokio::time::{sleep, Instant};
+
+/// Default UART speed (Pixhawk TELEM2 high-rate companion link).
+pub const DEFAULT_BAUD: u32 = 921_600;
+/// Most simultaneous clients on a `tcp-listen` endpoint or peers on `udp`.
+pub const MAX_PEERS: usize = 8;
+/// UDP peers idle for longer than this are forgotten.
+pub const UDP_PEER_IDLE: Duration = Duration::from_secs(30);
+
+const READ_BUF: usize = 4096;
+const CLIENT_QUEUE: usize = 512;
+const RECONNECT_MIN: Duration = Duration::from_millis(250);
+const RECONNECT_MAX: Duration = Duration::from_secs(2);
+
+/// A parsed endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// Serial port.
+    Serial {
+        /// Device path (`/dev/ttyAMA0`) or port name (`COM3`).
+        path: String,
+        /// Baud rate.
+        baud: u32,
+    },
+    /// TCP client.
+    Tcp {
+        /// `host:port` to connect to.
+        addr: String,
+    },
+    /// TCP server.
+    TcpListen {
+        /// `host:port` to listen on.
+        addr: String,
+    },
+    /// UDP socket bound locally, peers learned from traffic.
+    UdpBind {
+        /// `host:port` to bind.
+        addr: String,
+    },
+    /// UDP socket sending to a fixed peer.
+    UdpOut {
+        /// `host:port` of the remote peer.
+        addr: String,
+    },
+}
+
+/// Error from parsing an endpoint URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointError(pub String);
+
+impl std::fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for EndpointError {}
+
+fn check_host_port(scheme: &str, rest: &str) -> Result<String, EndpointError> {
+    let (host, port) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| EndpointError(format!("{scheme}:// needs HOST:PORT, got '{rest}'")))?;
+    if host.is_empty() {
+        return Err(EndpointError(format!(
+            "{scheme}:// has an empty host in '{rest}'"
+        )));
+    }
+    port.parse::<u16>()
+        .map_err(|_| EndpointError(format!("{scheme}:// has an invalid port in '{rest}'")))?;
+    Ok(rest.to_string())
+}
+
+impl FromStr for Endpoint {
+    type Err = EndpointError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let (scheme, rest) = s
+            .split_once("://")
+            .ok_or_else(|| EndpointError(format!("endpoint '{s}' is missing a scheme")))?;
+        match scheme {
+            "serial" => {
+                if rest.is_empty() {
+                    return Err(EndpointError("serial:// needs a device path".into()));
+                }
+                // A trailing ":<digits>" is the baud rate. Anything else,
+                // including a Windows "COM3" name, is the path.
+                match rest.rsplit_once(':') {
+                    Some((path, baud))
+                        if !path.is_empty()
+                            && !baud.is_empty()
+                            && baud.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        let baud =
+                            baud.parse::<u32>().ok().filter(|b| *b > 0).ok_or_else(|| {
+                                EndpointError(format!("invalid baud rate in '{s}'"))
+                            })?;
+                        Ok(Endpoint::Serial {
+                            path: path.to_string(),
+                            baud,
+                        })
+                    }
+                    _ => Ok(Endpoint::Serial {
+                        path: rest.to_string(),
+                        baud: DEFAULT_BAUD,
+                    }),
+                }
+            }
+            "tcp" => Ok(Endpoint::Tcp {
+                addr: check_host_port(scheme, rest)?,
+            }),
+            "tcp-listen" => Ok(Endpoint::TcpListen {
+                addr: check_host_port(scheme, rest)?,
+            }),
+            "udp" | "udpin" => Ok(Endpoint::UdpBind {
+                addr: check_host_port(scheme, rest)?,
+            }),
+            "udpout" => Ok(Endpoint::UdpOut {
+                addr: check_host_port(scheme, rest)?,
+            }),
+            other => Err(EndpointError(format!(
+                "unsupported scheme '{other}://' (use serial, tcp, tcp-listen, udp or udpout)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Endpoint::Serial { path, baud } => write!(f, "serial://{path}:{baud}"),
+            Endpoint::Tcp { addr } => write!(f, "tcp://{addr}"),
+            Endpoint::TcpListen { addr } => write!(f, "tcp-listen://{addr}"),
+            Endpoint::UdpBind { addr } => write!(f, "udp://{addr}"),
+            Endpoint::UdpOut { addr } => write!(f, "udpout://{addr}"),
+        }
+    }
+}
+
+/// Identifies one remote party across all links of a daemon.
+pub type PeerId = u64;
+
+/// Index of a link within the daemon.
+pub type LinkId = usize;
+
+static NEXT_PEER: AtomicU64 = AtomicU64::new(1);
+
+fn next_peer() -> PeerId {
+    NEXT_PEER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Something that happened on a link.
+#[derive(Debug)]
+pub enum LinkEvent {
+    /// A peer connected.
+    Up {
+        /// Peer id.
+        peer: PeerId,
+        /// Human readable description of the peer.
+        desc: String,
+    },
+    /// Bytes arrived from a peer.
+    Data {
+        /// Peer id.
+        peer: PeerId,
+        /// Received bytes.
+        bytes: Vec<u8>,
+    },
+    /// A peer disconnected.
+    Down {
+        /// Peer id.
+        peer: PeerId,
+        /// Why.
+        reason: String,
+    },
+}
+
+/// Bytes to send on a link.
+#[derive(Debug, Clone)]
+pub struct Outbound {
+    /// Destination peer, or `None` for every connected peer.
+    pub peer: Option<PeerId>,
+    /// One or more complete frames.
+    pub bytes: Arc<[u8]>,
+}
+
+/// Sender half used by links to report events to the daemon.
+pub type EventTx = mpsc::Sender<(LinkId, LinkEvent)>;
+
+/// Handle to a running link.
+#[derive(Debug)]
+pub struct LinkHandle {
+    /// Queue of outbound data.
+    pub out: mpsc::Sender<Outbound>,
+    /// Local socket address for endpoints that bind one.
+    pub local_addr: Option<SocketAddr>,
+    /// Endpoint this link was opened from.
+    pub endpoint: Endpoint,
+}
+
+/// Open an endpoint and start its I/O task.
+///
+/// Errors that an operator must fix (an address that cannot be bound) are
+/// returned immediately. Errors that can heal (the flight controller is not
+/// powered yet, a TCP peer is down) are retried in the background.
+pub async fn spawn_link(
+    endpoint: &Endpoint,
+    link: LinkId,
+    events: EventTx,
+    out_queue: usize,
+) -> io::Result<LinkHandle> {
+    let (out_tx, out_rx) = mpsc::channel::<Outbound>(out_queue.max(1));
+    let mut local_addr = None;
+    match endpoint {
+        Endpoint::Serial { path, baud } => {
+            tokio::spawn(serial_task(path.clone(), *baud, link, events, out_rx));
+        }
+        Endpoint::Tcp { addr } => {
+            tokio::spawn(tcp_client_task(addr.clone(), link, events, out_rx));
+        }
+        Endpoint::TcpListen { addr } => {
+            let listener = TcpListener::bind(addr.as_str()).await?;
+            local_addr = Some(listener.local_addr()?);
+            tokio::spawn(tcp_listen_task(listener, link, events, out_rx));
+        }
+        Endpoint::UdpBind { addr } => {
+            let socket = UdpSocket::bind(addr.as_str()).await?;
+            local_addr = Some(socket.local_addr()?);
+            tokio::spawn(udp_task(socket, None, link, events, out_rx));
+        }
+        Endpoint::UdpOut { addr } => {
+            let remote = tokio::net::lookup_host(addr.as_str())
+                .await?
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "no address for udpout peer")
+                })?;
+            let bind: SocketAddr = if remote.is_ipv4() {
+                ([0, 0, 0, 0], 0).into()
+            } else {
+                ([0u16; 8], 0).into()
+            };
+            let socket = UdpSocket::bind(bind).await?;
+            local_addr = Some(socket.local_addr()?);
+            tokio::spawn(udp_task(socket, Some(remote), link, events, out_rx));
+        }
+    }
+    Ok(LinkHandle {
+        out: out_tx,
+        local_addr,
+        endpoint: endpoint.clone(),
+    })
+}
+
+/// Wait for `delay` while throwing away anything queued for a dead link.
+/// Returns false when the daemon has dropped the outbound queue.
+async fn drain_for(out_rx: &mut mpsc::Receiver<Outbound>, delay: Duration) -> bool {
+    let deadline = Instant::now() + delay;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return true,
+            m = out_rx.recv() => {
+                if m.is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// Shuttle bytes between one stream and the daemon until either side fails.
+/// Returns the reason the stream ended, or `None` when the daemon went away.
+async fn pump_stream<S>(
+    stream: S,
+    peer: PeerId,
+    link: LinkId,
+    events: &EventTx,
+    out_rx: &mut mpsc::Receiver<Outbound>,
+) -> Option<String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
+    let mut buf = vec![0u8; READ_BUF];
+    loop {
+        tokio::select! {
+            r = rd.read(&mut buf) => match r {
+                Ok(0) => return Some("closed by peer".into()),
+                Ok(n) => {
+                    let ev = LinkEvent::Data { peer, bytes: buf[..n].to_vec() };
+                    if events.send((link, ev)).await.is_err() {
+                        return None;
+                    }
+                }
+                Err(e) => return Some(format!("read error: {e}")),
+            },
+            m = out_rx.recv() => match m {
+                Some(out) => {
+                    if let Err(e) = wr.write_all(&out.bytes).await {
+                        return Some(format!("write error: {e}"));
+                    }
+                }
+                None => return None,
+            },
+        }
+    }
+}
+
+async fn tcp_client_task(
+    addr: String,
+    link: LinkId,
+    events: EventTx,
+    mut out_rx: mpsc::Receiver<Outbound>,
+) {
+    let mut backoff = RECONNECT_MIN;
+    loop {
+        match TcpStream::connect(addr.as_str()).await {
+            Ok(stream) => {
+                backoff = RECONNECT_MIN;
+                let _ = stream.set_nodelay(true);
+                let peer = next_peer();
+                // Anything queued before the connection existed is stale.
+                while out_rx.try_recv().is_ok() {}
+                let up = LinkEvent::Up {
+                    peer,
+                    desc: format!("tcp://{addr}"),
+                };
+                if events.send((link, up)).await.is_err() {
+                    return;
+                }
+                let Some(reason) = pump_stream(stream, peer, link, &events, &mut out_rx).await
+                else {
+                    return;
+                };
+                if events
+                    .send((link, LinkEvent::Down { peer, reason }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(_) => {
+                backoff = (backoff * 2).min(RECONNECT_MAX);
+            }
+        }
+        if !drain_for(&mut out_rx, backoff).await {
+            return;
+        }
+    }
+}
+
+async fn serial_task(
+    path: String,
+    baud: u32,
+    link: LinkId,
+    events: EventTx,
+    mut out_rx: mpsc::Receiver<Outbound>,
+) {
+    use tokio_serial::SerialPortBuilderExt;
+    let mut backoff = RECONNECT_MIN;
+    let mut reported: Option<String> = None;
+    loop {
+        let opened = tokio_serial::new(path.as_str(), baud)
+            .data_bits(tokio_serial::DataBits::Eight)
+            .parity(tokio_serial::Parity::None)
+            .stop_bits(tokio_serial::StopBits::One)
+            .flow_control(tokio_serial::FlowControl::None)
+            .open_native_async();
+        match opened {
+            Ok(port) => {
+                backoff = RECONNECT_MIN;
+                reported = None;
+                let peer = next_peer();
+                while out_rx.try_recv().is_ok() {}
+                let up = LinkEvent::Up {
+                    peer,
+                    desc: format!("serial://{path}:{baud}"),
+                };
+                if events.send((link, up)).await.is_err() {
+                    return;
+                }
+                let Some(reason) = pump_stream(port, peer, link, &events, &mut out_rx).await else {
+                    return;
+                };
+                if events
+                    .send((link, LinkEvent::Down { peer, reason }))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if reported.as_deref() != Some(msg.as_str()) {
+                    crate::log::warn(&format!("serial {path}: {msg}, retrying"));
+                    reported = Some(msg);
+                }
+                backoff = (backoff * 2).min(RECONNECT_MAX);
+            }
+        }
+        if !drain_for(&mut out_rx, backoff).await {
+            return;
+        }
+    }
+}
+
+async fn tcp_client_io(
+    stream: TcpStream,
+    peer: PeerId,
+    link: LinkId,
+    events: EventTx,
+    mut rx: mpsc::Receiver<Arc<[u8]>>,
+) {
+    let (mut rd, mut wr) = stream.into_split();
+    let mut buf = vec![0u8; READ_BUF];
+    let reason = loop {
+        tokio::select! {
+            r = rd.read(&mut buf) => match r {
+                Ok(0) => break "closed by peer".to_string(),
+                Ok(n) => {
+                    let ev = LinkEvent::Data { peer, bytes: buf[..n].to_vec() };
+                    if events.send((link, ev)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(e) => break format!("read error: {e}"),
+            },
+            m = rx.recv() => match m {
+                Some(bytes) => {
+                    if let Err(e) = wr.write_all(&bytes).await {
+                        break format!("write error: {e}");
+                    }
+                }
+                // The listener dropped this client (queue overflow).
+                None => break "dropped: client too slow".to_string(),
+            },
+        }
+    };
+    let _ = events.send((link, LinkEvent::Down { peer, reason })).await;
+}
+
+async fn tcp_listen_task(
+    listener: TcpListener,
+    link: LinkId,
+    events: EventTx,
+    mut out_rx: mpsc::Receiver<Outbound>,
+) {
+    let mut clients: HashMap<PeerId, mpsc::Sender<Arc<[u8]>>> = HashMap::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, remote)) = accepted else {
+                    sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                clients.retain(|_, tx| !tx.is_closed());
+                if clients.len() >= MAX_PEERS {
+                    crate::log::warn(&format!(
+                        "tcp-listen: refusing {remote}, {MAX_PEERS} clients already connected"
+                    ));
+                    drop(stream);
+                    continue;
+                }
+                let _ = stream.set_nodelay(true);
+                let peer = next_peer();
+                let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
+                clients.insert(peer, tx);
+                let up = LinkEvent::Up { peer, desc: format!("tcp-client {remote}") };
+                if events.send((link, up)).await.is_err() {
+                    return;
+                }
+                tokio::spawn(tcp_client_io(stream, peer, link, events.clone(), rx));
+            }
+            m = out_rx.recv() => {
+                let Some(out) = m else { return };
+                match out.peer {
+                    Some(peer) => {
+                        let gone = clients
+                            .get(&peer)
+                            .is_some_and(|tx| tx.try_send(out.bytes).is_err());
+                        if gone {
+                            clients.remove(&peer);
+                        }
+                    }
+                    None => {
+                        // A client that cannot keep up is disconnected rather
+                        // than allowed to stall telemetry for the others.
+                        clients.retain(|_, tx| tx.try_send(out.bytes.clone()).is_ok());
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn udp_task(
+    socket: UdpSocket,
+    fixed: Option<SocketAddr>,
+    link: LinkId,
+    events: EventTx,
+    mut out_rx: mpsc::Receiver<Outbound>,
+) {
+    struct Peer {
+        id: PeerId,
+        last_seen: Instant,
+    }
+    let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
+    if let Some(addr) = fixed {
+        let id = next_peer();
+        peers.insert(
+            addr,
+            Peer {
+                id,
+                last_seen: Instant::now(),
+            },
+        );
+        let up = LinkEvent::Up {
+            peer: id,
+            desc: format!("udpout {addr}"),
+        };
+        if events.send((link, up)).await.is_err() {
+            return;
+        }
+    }
+    let mut buf = vec![0u8; 65_536];
+    let mut sweep = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            r = socket.recv_from(&mut buf) => {
+                let Ok((n, from)) = r else {
+                    // ICMP port-unreachable surfaces as an error on some
+                    // platforms. It is not fatal for a datagram socket.
+                    continue;
+                };
+                if fixed.is_some_and(|f| f != from) {
+                    continue;
+                }
+                let now = Instant::now();
+                let id = match peers.get_mut(&from) {
+                    Some(p) => {
+                        p.last_seen = now;
+                        p.id
+                    }
+                    None => {
+                        if peers.len() >= MAX_PEERS {
+                            let oldest = peers
+                                .iter()
+                                .min_by_key(|(_, p)| p.last_seen)
+                                .map(|(a, p)| (*a, p.id));
+                            if let Some((addr, old)) = oldest {
+                                peers.remove(&addr);
+                                let down = LinkEvent::Down {
+                                    peer: old,
+                                    reason: "evicted: too many udp peers".into(),
+                                };
+                                if events.send((link, down)).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        let id = next_peer();
+                        peers.insert(from, Peer { id, last_seen: now });
+                        let up = LinkEvent::Up { peer: id, desc: format!("udp {from}") };
+                        if events.send((link, up)).await.is_err() {
+                            return;
+                        }
+                        id
+                    }
+                };
+                let ev = LinkEvent::Data { peer: id, bytes: buf[..n].to_vec() };
+                if events.send((link, ev)).await.is_err() {
+                    return;
+                }
+            }
+            m = out_rx.recv() => {
+                let Some(out) = m else { return };
+                for (addr, p) in peers.iter() {
+                    if out.peer.is_none_or(|id| id == p.id) {
+                        let _ = socket.send_to(&out.bytes, addr).await;
+                    }
+                }
+            }
+            _ = sweep.tick() => {
+                if fixed.is_some() {
+                    continue;
+                }
+                let now = Instant::now();
+                let idle: Vec<(SocketAddr, PeerId)> = peers
+                    .iter()
+                    .filter(|(_, p)| now.duration_since(p.last_seen) > UDP_PEER_IDLE)
+                    .map(|(a, p)| (*a, p.id))
+                    .collect();
+                for (addr, id) in idle {
+                    peers.remove(&addr);
+                    let down = LinkEvent::Down { peer: id, reason: "udp peer idle".into() };
+                    if events.send((link, down)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    const T: Duration = Duration::from_secs(5);
+
+    #[test]
+    fn parses_every_scheme() {
+        assert_eq!(
+            "serial:///dev/ttyAMA0:921600".parse(),
+            Ok(Endpoint::Serial {
+                path: "/dev/ttyAMA0".into(),
+                baud: 921_600
+            })
+        );
+        assert_eq!(
+            "serial:///dev/ttyAMA0".parse(),
+            Ok(Endpoint::Serial {
+                path: "/dev/ttyAMA0".into(),
+                baud: DEFAULT_BAUD
+            })
+        );
+        assert_eq!(
+            "serial://COM7:115200".parse(),
+            Ok(Endpoint::Serial {
+                path: "COM7".into(),
+                baud: 115_200
+            })
+        );
+        assert_eq!(
+            "serial://COM7".parse(),
+            Ok(Endpoint::Serial {
+                path: "COM7".into(),
+                baud: DEFAULT_BAUD
+            })
+        );
+        assert_eq!(
+            "tcp://127.0.0.1:5760".parse(),
+            Ok(Endpoint::Tcp {
+                addr: "127.0.0.1:5760".into()
+            })
+        );
+        assert_eq!(
+            "tcp-listen://0.0.0.0:5770".parse(),
+            Ok(Endpoint::TcpListen {
+                addr: "0.0.0.0:5770".into()
+            })
+        );
+        assert_eq!(
+            "udp://127.0.0.1:14550".parse(),
+            Ok(Endpoint::UdpBind {
+                addr: "127.0.0.1:14550".into()
+            })
+        );
+        assert_eq!(
+            "udpin://127.0.0.1:14550".parse(),
+            Ok(Endpoint::UdpBind {
+                addr: "127.0.0.1:14550".into()
+            })
+        );
+        assert_eq!(
+            "udpout://localhost:14551".parse(),
+            Ok(Endpoint::UdpOut {
+                addr: "localhost:14551".into()
+            })
+        );
+        assert_eq!(
+            "tcp://[::1]:5760".parse(),
+            Ok(Endpoint::Tcp {
+                addr: "[::1]:5760".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_endpoints() {
+        for bad in [
+            "",
+            "127.0.0.1:5760",
+            "tcp://127.0.0.1",
+            "tcp://:5760",
+            "tcp://host:notaport",
+            "tcp://host:70000",
+            "udp://host",
+            "serial://",
+            "serial:///dev/ttyAMA0:0",
+            "http://example.invalid:80",
+        ] {
+            assert!(bad.parse::<Endpoint>().is_err(), "accepted '{bad}'");
+        }
+    }
+
+    #[test]
+    fn display_round_trips() {
+        for s in [
+            "serial:///dev/ttyAMA0:921600",
+            "tcp://127.0.0.1:5760",
+            "tcp-listen://127.0.0.1:5770",
+            "udp://127.0.0.1:14550",
+            "udpout://127.0.0.1:14551",
+        ] {
+            let e: Endpoint = s.parse().unwrap();
+            assert_eq!(e.to_string(), s);
+            assert_eq!(e.to_string().parse::<Endpoint>().unwrap(), e);
+        }
+    }
+
+    async fn next_event(rx: &mut mpsc::Receiver<(LinkId, LinkEvent)>) -> LinkEvent {
+        timeout(T, rx.recv())
+            .await
+            .expect("event in time")
+            .expect("channel open")
+            .1
+    }
+
+    async fn expect_up(rx: &mut mpsc::Receiver<(LinkId, LinkEvent)>) -> PeerId {
+        match next_event(rx).await {
+            LinkEvent::Up { peer, .. } => peer,
+            other => panic!("expected Up, got {other:?}"),
+        }
+    }
+
+    async fn expect_data(rx: &mut mpsc::Receiver<(LinkId, LinkEvent)>, peer: PeerId) -> Vec<u8> {
+        match next_event(rx).await {
+            LinkEvent::Data { peer: p, bytes } => {
+                assert_eq!(p, peer);
+                bytes
+            }
+            other => panic!("expected Data, got {other:?}"),
+        }
+    }
+
+    fn out(peer: Option<PeerId>, bytes: &[u8]) -> Outbound {
+        Outbound {
+            peer,
+            bytes: Arc::from(bytes),
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_listen_serves_clients_and_survives_reconnect() {
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = "tcp-listen://127.0.0.1:0".parse().unwrap();
+        let link = spawn_link(&ep, 3, etx, 64).await.unwrap();
+        let addr = link.local_addr.unwrap();
+
+        let mut a = TcpStream::connect(addr).await.unwrap();
+        let pa = expect_up(&mut erx).await;
+        let mut b = TcpStream::connect(addr).await.unwrap();
+        let pb = expect_up(&mut erx).await;
+        assert_ne!(pa, pb);
+
+        a.write_all(b"from-a").await.unwrap();
+        assert_eq!(expect_data(&mut erx, pa).await, b"from-a");
+
+        // Broadcast reaches both, unicast reaches one.
+        link.out.send(out(None, b"all")).await.unwrap();
+        link.out.send(out(Some(pb), b"only-b")).await.unwrap();
+        let mut buf = [0u8; 3];
+        timeout(T, a.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"all");
+        let mut buf = [0u8; 9];
+        timeout(T, b.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"allonly-b");
+
+        // Client A drops and comes back as a new peer.
+        drop(a);
+        match next_event(&mut erx).await {
+            LinkEvent::Down { peer, .. } => assert_eq!(peer, pa),
+            other => panic!("expected Down, got {other:?}"),
+        }
+        let mut a2 = TcpStream::connect(addr).await.unwrap();
+        let pa2 = expect_up(&mut erx).await;
+        assert_ne!(pa2, pa);
+        link.out.send(out(None, b"again")).await.unwrap();
+        let mut buf = [0u8; 5];
+        timeout(T, a2.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"again");
+        timeout(T, b.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"again");
+    }
+
+    #[tokio::test]
+    async fn tcp_client_reconnects_and_discards_stale_output() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = format!("tcp://{addr}").parse().unwrap();
+        let link = spawn_link(&ep, 0, etx, 64).await.unwrap();
+
+        let (mut s1, _) = timeout(T, listener.accept()).await.unwrap().unwrap();
+        let p1 = expect_up(&mut erx).await;
+        s1.write_all(b"hello").await.unwrap();
+        assert_eq!(expect_data(&mut erx, p1).await, b"hello");
+        link.out.send(out(None, b"cmd1")).await.unwrap();
+        let mut buf = [0u8; 4];
+        timeout(T, s1.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"cmd1");
+
+        drop(s1);
+        match next_event(&mut erx).await {
+            LinkEvent::Down { peer, .. } => assert_eq!(peer, p1),
+            other => panic!("expected Down, got {other:?}"),
+        }
+        // Queued while disconnected: must never be delivered.
+        link.out.send(out(None, b"STALE")).await.unwrap();
+
+        let (mut s2, _) = timeout(T, listener.accept()).await.unwrap().unwrap();
+        let p2 = expect_up(&mut erx).await;
+        assert_ne!(p1, p2);
+        link.out.send(out(None, b"fresh")).await.unwrap();
+        let mut buf = [0u8; 5];
+        timeout(T, s2.read_exact(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf, b"fresh");
+    }
+
+    #[tokio::test]
+    async fn udp_bind_learns_peers_and_replies_to_sender() {
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = "udp://127.0.0.1:0".parse().unwrap();
+        let link = spawn_link(&ep, 1, etx, 64).await.unwrap();
+        let addr = link.local_addr.unwrap();
+
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.send_to(b"a1", addr).await.unwrap();
+        let pa = expect_up(&mut erx).await;
+        assert_eq!(expect_data(&mut erx, pa).await, b"a1");
+        b.send_to(b"b1", addr).await.unwrap();
+        let pb = expect_up(&mut erx).await;
+        assert_eq!(expect_data(&mut erx, pb).await, b"b1");
+
+        link.out.send(out(Some(pa), b"to-a")).await.unwrap();
+        link.out.send(out(None, b"both")).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = timeout(T, a.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"to-a");
+        let (n, _) = timeout(T, a.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"both");
+        let (n, _) = timeout(T, b.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"both");
+    }
+
+    #[tokio::test]
+    async fn udpout_talks_to_fixed_peer_only() {
+        let remote = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let raddr = remote.local_addr().unwrap();
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = format!("udpout://{raddr}").parse().unwrap();
+        let link = spawn_link(&ep, 2, etx, 64).await.unwrap();
+        let peer = expect_up(&mut erx).await;
+
+        link.out.send(out(None, b"ping")).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, from) = timeout(T, remote.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"ping");
+
+        // A stranger sending to the socket is ignored.
+        let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        stranger.send_to(b"spoof", from).await.unwrap();
+        remote.send_to(b"pong", from).await.unwrap();
+        assert_eq!(expect_data(&mut erx, peer).await, b"pong");
+    }
+
+    #[tokio::test]
+    async fn bind_failure_is_reported_at_startup() {
+        let taken = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = taken.local_addr().unwrap();
+        let (etx, _erx) = mpsc::channel(4);
+        let ep: Endpoint = format!("tcp-listen://{addr}").parse().unwrap();
+        assert!(spawn_link(&ep, 0, etx, 4).await.is_err());
+    }
+}

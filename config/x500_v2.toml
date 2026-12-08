@@ -1,0 +1,127 @@
+# mavguard configuration: X500 V2 quadcopter
+# Pixhawk 6C (ArduCopter) + Raspberry Pi 5 companion computer
+#
+# Wiring: Pixhawk 6C TELEM2 <-> Raspberry Pi 5 GPIO 14/15 (UART0).
+# ArduCopter parameters for the port: SERIAL2_PROTOCOL = 2 (MAVLink 2),
+# SERIAL2_BAUD = 921, BRD_SER2_RTSCTS = 0.
+#
+# Validate after editing:  mavguard --config /etc/mavguard/mavguard.toml --check
+
+[link]
+# The flight controller. On a Raspberry Pi 5 the GPIO header UART is
+# /dev/ttyAMA0 once "dtparam=uart0=on" is set in /boot/firmware/config.txt
+# and the serial login console is disabled.
+fc = "serial:///dev/ttyAMA0:921600"
+
+# Where companion software connects. There is no authentication on these
+# sockets, so keep them on loopback. Anything that can reach them can command
+# the vehicle within the limits below.
+companion = [
+    "tcp-listen://127.0.0.1:5770", # autonomy stack, MCP tools
+    "udp://127.0.0.1:14550",       # field console on the same host
+]
+
+[identity]
+vehicle_sysid = 1    # SYSID_THISMAV on the autopilot
+vehicle_compid = 1   # MAV_COMP_ID_AUTOPILOT1
+guard_sysid = 1      # frames originated by mavguard use this identity
+guard_compid = 194   # MAV_COMP_ID_ONBOARD_COMPUTER4, must be unique on the vehicle
+emit_heartbeat = true # 1 Hz HEARTBEAT, custom_mode carries the supervisor state
+
+[limits]
+# Every value in this section is mandatory. All altitudes are meters above
+# home, taken from GLOBAL_POSITION_INT.relative_alt.
+min_alt_m = 2.0             # floor for commanded targets and descents
+max_alt_m = 30.0            # ceiling
+max_radius_m = 100.0        # geofence cylinder around home
+max_horiz_speed_mps = 5.0
+max_climb_rate_mps = 2.0
+max_descent_rate_mps = 1.5
+max_yaw_rate_rad_s = 1.0    # about 57 deg/s
+
+# Refuse all motion while GLOBAL_POSITION_INT is older than the timeout.
+require_valid_telemetry = true
+telemetry_timeout_ms = 1500
+
+# AMSL altitude frames (MAV_FRAME_GLOBAL, MAV_FRAME_GLOBAL_INT) are refused
+# unless this is true, in which case they are converted through the home
+# altitude and clamped like relative frames.
+allow_absolute_alt_frames = false
+
+# Position targets are checked against the altitude window and the geofence,
+# but the autopilot flies to them at its own waypoint speed (WP_SPD or
+# WPNAV_SPEED depending on firmware), which the speed limits above do not
+# bound. Either keep that parameter at or below max_horiz_speed_mps on the
+# vehicle, or set this to false to accept velocity setpoints only.
+allow_position_targets = true
+
+# Look-ahead used to slow velocity setpoints before a limit is reached.
+velocity_horizon_s = 1.0
+
+[commands]
+# Default deny. Only these MAV_CMD ids are forwarded, each through a
+# dedicated validator. Dangerous commands (DO_FENCE_ENABLE, DO_SET_SERVO,
+# DO_SET_RELAY, PREFLIGHT_REBOOT_SHUTDOWN, DO_SET_HOME, DO_MOTOR_TEST,
+# DO_FLIGHTTERMINATION and others) are rejected at load time if listed here.
+allow = [
+    "COMPONENT_ARM_DISARM",   # normal arm and disarm only, never forced
+    "NAV_TAKEOFF",            # altitude clamped to [min_alt_m, max_alt_m]
+    "NAV_LAND",
+    "NAV_RETURN_TO_LAUNCH",
+    "DO_SET_MODE",            # restricted to allowed_modes
+    "CONDITION_YAW",          # rate clamped to max_yaw_rate_rad_s
+    "REQUEST_MESSAGE",
+    "SET_MESSAGE_INTERVAL",
+]
+
+# ArduCopter custom modes the companion may request:
+# 4 GUIDED, 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE.
+allowed_modes = [4, 5, 6, 9, 17]
+
+# Parameter writes from the companion side are refused.
+allow_param_set = false
+param_allowlist = []
+
+# Message ids forwarded without inspection (read-only requests and protocol
+# housekeeping): PING, PARAM_REQUEST_READ, PARAM_REQUEST_LIST,
+# MISSION_REQUEST, MISSION_REQUEST_LIST, MISSION_ACK, MISSION_REQUEST_INT,
+# REQUEST_DATA_STREAM, TIMESYNC.
+passthrough_msg_ids = [4, 20, 21, 40, 43, 47, 51, 66, 111]
+
+[watchdog]
+# The companion must send HEARTBEAT faster than this. 500 ms needs a
+# heartbeat rate of 5 Hz or more to leave margin for one lost message.
+companion_heartbeat_timeout_ms = 500
+
+# ArduCopter mode commanded when the companion goes silent while the vehicle
+# is armed in GUIDED. 5 = LOITER (needs a position estimate and puts the
+# throttle stick in authority, so the pilot should hold it at mid).
+watchdog_fallback_mode = 5
+retry_interval_ms = 1000
+
+guided_mode = 4
+vehicle_heartbeat_timeout_ms = 3000
+
+# Uncomment to feed the watchdog only from one specific component, so that a
+# console connected alongside cannot mask a dead autonomy stack.
+# companion_sysid = 245
+# companion_compid = 191
+
+[telemetry]
+# mavguard asks the autopilot for the streams it depends on, so it does not
+# rely on SRx_ parameters or on a companion requesting them.
+request_streams = true
+position_rate_hz = 10   # GLOBAL_POSITION_INT and LOCAL_POSITION_NED
+heartbeat_rate_hz = 5   # bounds pilot-override detection latency to 200 ms
+
+[audit]
+dir = "/var/log/mavguard"
+max_file_bytes = 8388608   # 8 MiB per file
+max_files = 4              # at most 32 MiB on disk
+sync_interval_ms = 1000    # fdatasync cadence for ALLOWED and CLAMPED records
+coalesce_window_ms = 1000  # fold repeated setpoint records into one per second
+log_allowed = true
+stats_interval_s = 60
+
+[log]
+level = "info"
