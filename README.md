@@ -7,14 +7,14 @@ is parsed, checked against a fixed policy, and then forwarded, rewritten to
 fit the limits, or dropped. Telemetry from the autopilot passes back
 unmodified.
 
-It is built for one job: letting experimental autonomy code, AI agents and
-ad hoc scripts fly a real vehicle without giving them the ability to leave a
-defined envelope, reconfigure the autopilot, or keep control when the pilot
-wants it back.
+The supervisor limits the commands experimental autonomy code can send,
+blocks changes to protected autopilot settings, and yields control when the
+pilot switches out of GUIDED mode.
 
 Target platform: Raspberry Pi 5 (64-bit) wired to a Pixhawk 6C running
-ArduCopter, TELEM2 at 921600 baud. Nothing in the code is specific to that
-pairing beyond the ArduCopter mode numbers in the default configuration.
+ArduCopter, TELEM2 at 921600 baud. Verification so far covers ArduCopter
+software-in-the-loop (SITL). Physical bench and flight tests with the Pi 5
+and Pixhawk 6C are pending.
 
 ## Architecture
 
