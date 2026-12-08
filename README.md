@@ -1,5 +1,7 @@
 # mavguard-rs
 
+[![CI](https://github.com/CollinCraig/mavguard-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/mavguard-rs/actions/workflows/ci.yml)
+
 `mavguard` is a MAVLink safety supervisor. It runs on the companion computer,
 owns the serial link to the flight controller, and is the only path by which
 companion software can talk to the autopilot. Every frame a companion sends

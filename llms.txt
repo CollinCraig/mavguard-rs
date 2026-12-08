@@ -1,0 +1,44 @@
+# mavguard-rs
+
+Install the mavguard CLI with stable Rust:
+
+    cargo install --git https://github.com/CollinCraig/mavguard-rs
+
+mavguard filters MAVLink commands between companion software and an ArduCopter
+flight controller. It can forward, clamp or deny a request. Autopilot telemetry
+passes back unchanged. The supervisor watches companion heartbeats and yields
+control when the pilot leaves GUIDED mode.
+
+From the repository root, validate the example configuration, then run the
+daemon with the endpoints specified in that file:
+
+    mavguard --config config/x500_v2.toml --check
+    mavguard --config config/x500_v2.toml
+
+## Verification
+
+GitHub Actions runs these checks on Ubuntu for pushes and pull requests to main:
+
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo test
+
+The default suite runs unit tests and TCP/UDP loopback tests. The ignored
+live simulation test requires a local ArduCopter SITL binary and parameter file:
+
+    MAVGUARD_SITL_BIN=/path/to/ardupilot/build/sitl/bin/arducopter \
+    MAVGUARD_SITL_PARM=/path/to/ardupilot/Tools/autotest/default_params/copter.parm \
+        cargo test --test sitl_live -- --ignored --nocapture
+
+Physical bench and flight verification on the Raspberry Pi 5 and Pixhawk 6C
+are pending.
+
+## Repository map
+
+- src/main.rs parses CLI arguments and validates the configuration.
+- src/daemon.rs and src/transport.rs run the event loop and serial, TCP and UDP links.
+- src/mavlink_v2.rs decodes frames. src/guard.rs connects the codec, supervisor, policy and audit log.
+- src/policy.rs evaluates commands and setpoints. src/supervisor.rs tracks control authority.
+- tests/loopback.rs exercises the daemon over sockets. tests/sitl_live.rs drives ArduCopter SITL.
+- README.md documents the command limits, hardware setup and recorded SITL results.
+- LICENSE contains the MIT license.
