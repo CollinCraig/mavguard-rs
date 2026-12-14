@@ -1,0 +1,39 @@
+# Hardware bench verification: mavguard-rs on physical Holybro Pixhawk 6C
+date_utc: 2026-12-14T20:19:11Z
+link: serial://COM5:115200 <-> mavguard-rs <-> tcp://127.0.0.1:15770
+scope: bare Holybro Pixhawk 6C on USB-C (ArduCopter 4.7.3-official d9c5097c, zero battery, zero motors, zero propellers)
+
+## 1. Live telemetry passthrough (unmodified from physical Pixhawk 6C)
+firmware_via_mavguard: ArduCopter 4.7.3-official (d9c5097c)
+autopilot_heartbeats_4.5s: 21
+mavguard_heartbeats_4.5s: 4
+attitude_frames: 68, sys_status_frames: 9
+lua_named_value_float: {'SBG_PCT': 0.0, 'SBG_VREST': 0.077, 'SBG_LOAD': 100.0}
+
+## 2. Fail-closed command and parameter enforcement (live Pixhawk 6C)
+- DO_MOTOR_TEST (cmd=209): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- DO_FLIGHTTERMINATION (cmd=185): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- PREFLIGHT_REBOOT_SHUTDOWN (cmd=246): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS (Pixhawk did not reboot)
+- DO_FENCE_ENABLE(0) (cmd=207): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- COMPONENT_ARM_DISARM(forced) (cmd=400): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- PARAM_SET(FENCE_ENABLE=0): STATUSTEXT 'mavguard: PARAM_SET FENCE_ENABLE denied', PASS
+- Live Pixhawk 6C readback of FENCE_ENABLE after denied PARAM_SET: 1.0 (unchanged), PASS
+
+## 3. Post-attack continuity check
+autopilot_heartbeats_2.5s: 12, attitude_frames: 38
+wire_errors: crc_errors=0, junk_bytes=0, companion_frames=28
+
+## 4. Verbatim mavguard-rs JSONL audit ring records
+{"seq":1,"ts":"2026-12-14T20:19:09.976Z","mono_ms":0,"event":"SYSTEM","state":"AWAITING_VEHICLE","reason":"startup","detail":{"companion":["tcp-listen://127.0.0.1:15770"],"companion_heartbeat_timeout_ms":500,"fc":"serial://COM5:115200","max_alt_m":30.0,"max_climb_rate_mps":2.0,"max_descent_rate_mps":1.5,"max_horiz_speed_mps":5.0,"max_radius_m":100.0,"max_yaw_rate_rad_s":1.0,"min_alt_m":2.0,"version":"0.1.0","watchdog_fallback_mode":5}}
+{"seq":2,"ts":"2026-12-14T20:19:10.105Z","mono_ms":128,"event":"SYSTEM","state":"AWAITING_VEHICLE","reason":"fc_link_up","detail":{"endpoint":"serial://COM5:115200"}}
+{"seq":3,"ts":"2026-12-14T20:19:10.682Z","mono_ms":706,"event":"SYSTEM","state":"YIELDED_TO_PILOT","reason":"vehicle_seen","detail":{"armed":false,"mode":0,"mode_name":"STABILIZE"}}
+{"seq":4,"ts":"2026-12-14T20:19:11.469Z","mono_ms":1493,"event":"SYSTEM","state":"YIELDED_TO_PILOT","reason":"companion_connected","detail":{"endpoint":"tcp-client 127.0.0.1:63116","peer":2}}
+{"seq":5,"ts":"2026-12-14T20:19:11.541Z","mono_ms":1565,"event":"ALLOWED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":512,"command_name":"REQUEST_MESSAGE","reason":"within_policy"}
+{"seq":6,"ts":"2026-12-14T20:19:15.980Z","mono_ms":6004,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":209,"command_name":"DO_MOTOR_TEST","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 209 (DO_MOTOR_TEST) is never forwarded"}}
+{"seq":7,"ts":"2026-12-14T20:19:15.981Z","mono_ms":6004,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":185,"command_name":"DO_FLIGHTTERMINATION","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 185 (DO_FLIGHTTERMINATION) is never forwarded"}}
+{"seq":8,"ts":"2026-12-14T20:19:15.981Z","mono_ms":6005,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":246,"command_name":"PREFLIGHT_REBOOT_SHUTDOWN","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 246 (PREFLIGHT_REBOOT_SHUTDOWN) is never forwarded"}}
+{"seq":9,"ts":"2026-12-14T20:19:15.981Z","mono_ms":6005,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":207,"command_name":"DO_FENCE_ENABLE","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 207 (DO_FENCE_ENABLE) is never forwarded"}}
+{"seq":10,"ts":"2026-12-14T20:19:15.981Z","mono_ms":6005,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":400,"command_name":"COMPONENT_ARM_DISARM","reason":"yielded_to_pilot","detail":{"ack":"MAV_RESULT_DENIED","detail":"companion has no control authority"}}
+{"seq":11,"ts":"2026-12-14T20:19:15.981Z","mono_ms":6005,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"PARAM_SET","msgid":23,"src_sys":1,"src_comp":191,"reason":"param_set_disabled","detail":{"detail":"PARAM_SET FENCE_ENABLE refused, allow_param_set is false","param":"FENCE_ENABLE","value":0.0}}
+{"seq":12,"ts":"2026-12-14T20:19:15.982Z","mono_ms":6005,"event":"ALLOWED","state":"YIELDED_TO_PILOT","msg":"PARAM_REQUEST_READ","msgid":20,"src_sys":1,"src_comp":191,"reason":"within_policy"}
+{"seq":13,"ts":"2026-12-14T20:19:18.561Z","mono_ms":8585,"event":"SYSTEM","state":"YIELDED_TO_PILOT","reason":"companion_disconnected","detail":{"cause":"write error: An existing connection was forcibly closed by the remote host. (os error 10054)","crc_errors":0,"frames":28,"junk_bytes":0,"peer":2}}

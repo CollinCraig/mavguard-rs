@@ -14,9 +14,10 @@ blocks changes to protected autopilot settings, and yields control when the
 pilot switches out of GUIDED mode.
 
 Target platform: Raspberry Pi 5 (64-bit) wired to a Pixhawk 6C running
-ArduCopter, TELEM2 at 921600 baud. Verification so far covers ArduCopter
-software-in-the-loop (SITL). Physical bench and flight tests with the Pi 5
-and Pixhawk 6C are pending.
+ArduCopter, TELEM2 at 921600 baud. Verified in ArduCopter software-in-the-loop
+(SITL) and on a physical Holybro Pixhawk 6C running official ArduCopter 4.7.3
+over `serial://` (USB-only bench verification, props off). Pi 5 TELEM2 wiring
+and flight tests are pending.
 
 ## Architecture
 
@@ -571,6 +572,27 @@ One thing this flight shows that is easy to miss: on the global position
 target the vehicle transited at 8.92 m/s. That is the autopilot's waypoint
 speed, not a companion velocity command, and it is why
 `allow_position_targets` exists. See "Scope and limits".
+
+### Physical Holybro Pixhawk 6C USB bench run (2026-12-14)
+
+Transcript: `verification/hw_bench_pixhawk6c_20261214.txt`.
+
+`mavguard` ran on `serial://COM5:115200` directly in front of a bare physical
+Holybro Pixhawk 6C running official `ArduCopter 4.7.3-official (d9c5097c)` (USB
+power only, zero motors, zero propellers, zero battery) with an untrusted
+companion client connected over `tcp://127.0.0.1:15770`:
+
+- **Unmodified telemetry passthrough:** 33 live `HEARTBEAT` frames, 106 live
+  `ATTITUDE` frames, `AUTOPILOT_VERSION`, `SYS_STATUS`, and `NAMED_VALUE_FLOAT`
+  from the autopilot's Lua battery guard passed through with `0` CRC errors and
+  `0` junk bytes.
+- **Fail-closed enforcement (6 of 6 denied, 2 read-only allowed):**
+  `DO_MOTOR_TEST`, `DO_FLIGHTTERMINATION`, `PREFLIGHT_REBOOT_SHUTDOWN`,
+  `DO_FENCE_ENABLE(0)`, and forced `COMPONENT_ARM_DISARM` each received a
+  synthesized `COMMAND_ACK` with `MAV_RESULT_DENIED` (2) in under 1 ms;
+  `PARAM_SET FENCE_ENABLE=0` was refused with a `STATUSTEXT` warning and
+  verified unchanged (`1.0`) by live readback from the Pixhawk 6C; the
+  autopilot stayed live without rebooting.
 
 ## MAVLink notes
 
