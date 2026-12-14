@@ -815,7 +815,7 @@ async fn live_arducopter_sitl_end_to_end() {
             let mut n = 0u32;
             loop {
                 tick.tick().await;
-                if n.is_multiple_of(10) {
+                if n % 10 == 0 {
                     tx.send(id::HEARTBEAT, &gcs_heartbeat());
                 }
                 tx.send(

@@ -594,6 +594,24 @@ companion client connected over `tcp://127.0.0.1:15770`:
   verified unchanged (`1.0`) by live readback from the Pixhawk 6C; the
   autopilot stayed live without rebooting.
 
+### Native ARM64 Raspberry Pi 5 <-> Pixhawk 6C bench run (2026-12-14)
+
+Transcript: `verification/hw_bench_pi5_pixhawk6c_20261214.txt`.
+
+`mavguard` was built natively on a Raspberry Pi 5 (8 GB, Debian 13 trixie
+aarch64, `rustc 1.85.1`, 1.2 MiB stripped LTO binary, 184/184 library tests
+passing in 0.28 s) and run on `serial:///dev/ttyACM0:115200` against the
+physical Holybro Pixhawk 6C (`3162:0053`, `ArduCopter 4.7.3-official d9c5097c`):
+
+- **Live telemetry:** 350 FC frames (`0` CRC errors, `0` dropped frames), 30
+  autopilot heartbeats, 5 mavguard heartbeats, `AUTOPILOT_VERSION`, and live
+  Lua `NAMED_VALUE_FLOAT` (`SBG_PCT`, `SBG_VREST`, `SBG_LOAD`).
+- **Fail-closed enforcement (6 of 6 denied):** identical `MAV_RESULT_DENIED`
+  enforcement across all 5 dangerous commands plus `PARAM_SET FENCE_ENABLE=0`
+  refused with `STATUSTEXT` and `FENCE_ENABLE=1.0` verified unchanged on live
+  Pixhawk 6C readback. `TELEM2` UART link (`serial:///dev/ttyAMA0:921600`) will
+  be verified once the custom X500 carrier PCB is assembled.
+
 ## MAVLink notes
 
 - `MAV_RESULT_DENIED` is 2 in the MAVLink common dialect. The value 4 is

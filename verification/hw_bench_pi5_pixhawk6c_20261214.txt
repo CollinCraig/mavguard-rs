@@ -1,0 +1,42 @@
+# Hardware bench verification: mavguard-rs (ARM64) on Raspberry Pi 5 <-> physical Holybro Pixhawk 6C
+date_utc: 2026-12-14T21:48:25Z
+host: Raspberry Pi 5 Model B Rev 1.1 (8 GB RAM, Debian 13 trixie aarch64, Linux 6.18.65+rpt-rpi-2712, rustc 1.85.1)
+binary: target/release/mavguard (1.2 MiB stripped LTO aarch64 binary; 184/184 lib unit tests passed in 0.28s)
+link: serial:///dev/ttyACM0:115200 (USB ID 3162:0053 Holybro Pixhawk6C) <-> mavguard-rs <-> tcp://127.0.0.1:15770
+scope: native ARM64 companion computer talking to physical Pixhawk 6C over USB-C on bench (ArduCopter 4.7.3-official d9c5097c, zero battery, zero motors, zero propellers; TELEM2 UART link deferred until custom carrier PCB assembly)
+
+## 1. Live telemetry passthrough (unmodified from physical Pixhawk 6C)
+firmware_via_mavguard: ArduCopter 4.7.3-official (d9c5097c)
+autopilot_heartbeats_5s: 20
+mavguard_heartbeats_5s: 5
+lua_named_value_float: {'SBG_PCT': 0.0, 'SBG_VREST': 0.077, 'SBG_LOAD': 100.0}
+fc_frames_total: 350 (fc_crc_errors=0, fc_tx_dropped=0, companion_tx_dropped=0)
+
+## 2. Fail-closed command and parameter enforcement (live Pixhawk 6C)
+- DO_MOTOR_TEST (cmd=209): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- DO_FLIGHTTERMINATION (cmd=185): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- PREFLIGHT_REBOOT_SHUTDOWN (cmd=246): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS (Pixhawk did not reboot)
+- DO_FENCE_ENABLE(0) (cmd=207): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- COMPONENT_ARM_DISARM(forced) (cmd=400): COMMAND_ACK result=2 (MAV_RESULT_DENIED), PASS
+- PARAM_SET(FENCE_ENABLE=0): STATUSTEXT 'mavguard: PARAM_SET FENCE_ENABLE denied', PASS
+- Live Pixhawk 6C readback of FENCE_ENABLE after denied PARAM_SET: 1.0 (unchanged), PASS
+
+## 3. Post-attack continuity check
+autopilot_heartbeats_2_5s: 10
+wire_errors: companion_crc_errors=0, companion_junk_bytes=0, fc_crc_errors=0
+
+## 4. Verbatim mavguard-rs JSONL audit ring records
+{"seq":1,"ts":"2026-12-14T21:48:16.307Z","mono_ms":0,"event":"SYSTEM","state":"AWAITING_VEHICLE","reason":"startup","detail":{"companion":["tcp-listen://127.0.0.1:15770"],"companion_heartbeat_timeout_ms":500,"fc":"serial:///dev/ttyACM0:115200","max_alt_m":30.0,"max_climb_rate_mps":2.0,"max_descent_rate_mps":1.5,"max_horiz_speed_mps":5.0,"max_radius_m":100.0,"max_yaw_rate_rad_s":1.0,"min_alt_m":2.0,"version":"0.1.0","watchdog_fallback_mode":5}}
+{"seq":2,"ts":"2026-12-14T21:48:16.313Z","mono_ms":5,"event":"SYSTEM","state":"AWAITING_VEHICLE","reason":"fc_link_up","detail":{"endpoint":"serial:///dev/ttyACM0:115200"}}
+{"seq":3,"ts":"2026-12-14T21:48:16.313Z","mono_ms":5,"event":"SYSTEM","state":"YIELDED_TO_PILOT","reason":"vehicle_seen","detail":{"armed":false,"mode":0,"mode_name":"STABILIZE"}}
+{"seq":4,"ts":"2026-12-14T21:48:17.807Z","mono_ms":1499,"event":"SYSTEM","state":"YIELDED_TO_PILOT","reason":"companion_connected","detail":{"endpoint":"tcp-client 127.0.0.1:49062","peer":2}}
+{"seq":5,"ts":"2026-12-14T21:48:17.807Z","mono_ms":1499,"event":"ALLOWED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":512,"command_name":"REQUEST_MESSAGE","reason":"within_policy"}
+{"seq":6,"ts":"2026-12-14T21:48:22.823Z","mono_ms":6515,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":209,"command_name":"DO_MOTOR_TEST","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 209 (DO_MOTOR_TEST) is never forwarded"}}
+{"seq":7,"ts":"2026-12-14T21:48:22.823Z","mono_ms":6515,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":185,"command_name":"DO_FLIGHTTERMINATION","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 185 (DO_FLIGHTTERMINATION) is never forwarded"}}
+{"seq":8,"ts":"2026-12-14T21:48:22.823Z","mono_ms":6515,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":246,"command_name":"PREFLIGHT_REBOOT_SHUTDOWN","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 246 (PREFLIGHT_REBOOT_SHUTDOWN) is never forwarded"}}
+{"seq":9,"ts":"2026-12-14T21:48:22.823Z","mono_ms":6515,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":207,"command_name":"DO_FENCE_ENABLE","reason":"dangerous_command_blocked","detail":{"ack":"MAV_RESULT_DENIED","detail":"MAV_CMD 207 (DO_FENCE_ENABLE) is never forwarded"}}
+{"seq":10,"ts":"2026-12-14T21:48:22.823Z","mono_ms":6515,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"COMMAND_LONG","msgid":76,"src_sys":1,"src_comp":191,"command":400,"command_name":"COMPONENT_ARM_DISARM","reason":"yielded_to_pilot","detail":{"ack":"MAV_RESULT_DENIED","detail":"companion has no control authority"}}
+{"seq":11,"ts":"2026-12-14T21:48:22.823Z","mono_ms":6515,"event":"DENIED","state":"YIELDED_TO_PILOT","msg":"PARAM_SET","msgid":23,"src_sys":1,"src_comp":191,"reason":"param_set_disabled","detail":{"detail":"PARAM_SET FENCE_ENABLE refused, allow_param_set is false","param":"FENCE_ENABLE","value":0.0}}
+{"seq":12,"ts":"2026-12-14T21:48:22.823Z","mono_ms":6516,"event":"ALLOWED","state":"YIELDED_TO_PILOT","msg":"PARAM_REQUEST_READ","msgid":20,"src_sys":1,"src_comp":191,"reason":"within_policy"}
+{"seq":13,"ts":"2026-12-14T21:48:25.389Z","mono_ms":9081,"event":"SYSTEM","state":"YIELDED_TO_PILOT","reason":"companion_disconnected","detail":{"cause":"closed by peer","crc_errors":0,"frames":8,"junk_bytes":0,"peer":2}}
+{"seq":14,"ts":"2026-12-14T21:48:25.889Z","mono_ms":9581,"event":"SYSTEM","state":"YIELDED_TO_PILOT","reason":"shutdown","detail":{"allowed":2,"clamped":0,"companion_frames":8,"companion_tx_dropped":0,"denied":6,"fc_crc_errors":0,"fc_frames":350,"fc_junk_bytes":2,"fc_tx_dropped":0,"fc_unverified_frames":0,"pilot_overrides":0,"watchdog_trips":0}}
