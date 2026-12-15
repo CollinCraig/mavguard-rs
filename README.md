@@ -80,6 +80,14 @@ onto its edge. Vertical velocity is limited so the vehicle cannot cross an
 edge within `velocity_horizon_s`. `NAV_TAKEOFF` altitude is clamped into the
 window.
 
+`velocity_horizon_s` defaults to 3 seconds, ArduCopter's default
+`GUID_TIMEOUT`. A velocity setpoint is checked when it arrives, and the
+autopilot keeps flying the last one for `GUID_TIMEOUT` if the companion then
+stops sending setpoints while still heartbeating. With the look-ahead at
+least as long as that timeout, the last setpoint the guard let through cannot
+carry the vehicle across a limit. If you raise `GUID_TIMEOUT` on the
+autopilot, raise `velocity_horizon_s` with it.
+
 **Geofence cylinder.** `max_radius_m` around home. Home comes from
 `HOME_POSITION`; until that arrives, the first valid position fix is used. A
 position target outside the cylinder is dropped. A velocity that would leave
@@ -109,7 +117,7 @@ how to validate can be put on the allowlist:
 | --- | --- |
 | `NAV_TAKEOFF` | altitude clamped to the window |
 | `NAV_LAND`, `NAV_RETURN_TO_LAUNCH` | none |
-| `DO_SET_MODE` | custom mode must be in `allowed_modes` |
+| `DO_SET_MODE` | custom mode must be in `allowed_modes`, which can never contain `guided_mode` |
 | `COMPONENT_ARM_DISARM` | forced arm and forced disarm refused |
 | `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s` |
 | `DO_CHANGE_SPEED` | clamped to the rate limits |
@@ -136,8 +144,12 @@ produces an audit record and a `STATUSTEXT` warning to the client.
 default-deny: heartbeats, the inspected messages above, and the ids in
 `passthrough_msg_ids` are forwarded. Mission upload, `SET_MODE`,
 `RC_CHANNELS_OVERRIDE`, `MANUAL_CONTROL`, `SET_ATTITUDE_TARGET`,
-`FILE_TRANSFER_PROTOCOL` and similar can never be put on the passthrough
-list. A companion frame that claims the autopilot's or the guard's own
+`FILE_TRANSFER_PROTOCOL`, `REQUEST_DATA_STREAM` and similar can never be put
+on the passthrough list. `REQUEST_DATA_STREAM` is on that list because it can
+stop the position and heartbeat streams the guard depends on. Companions set
+stream rates with `SET_MESSAGE_INTERVAL`, which is inspected. Should position
+telemetry go stale anyway, the guard asks the autopilot for its streams again
+on the next tick and then once a second until they are back. A companion frame that claims the autopilot's or the guard's own
 system and component id is dropped, as is any frame whose message id is not
 in the dialect table (its checksum cannot be verified).
 
@@ -152,6 +164,12 @@ GUIDED, the guard:
    repeats both every `retry_interval_ms` until the autopilot reports the new
    mode,
 3. writes `WATCHDOG_TRIP` to the audit log and blocks companion control.
+
+Both frames travel on a separate urgent lane to the flight controller link.
+The link writer empties that lane before it takes the next forwarded frame,
+so a companion that floods the link with forwardable traffic can fill the
+forwarding queue, and have its own frames dropped, without delaying or
+dropping the fallback.
 
 The block is latched. A heartbeat that comes back does not restore control:
 the vehicle has to leave GUIDED and be put back into GUIDED (by the pilot or
@@ -168,6 +186,17 @@ shows a mode other than GUIDED, the guard enters `YIELDED_TO_PILOT`, writes
 command with `MAV_RESULT_DENIED`, including `DO_SET_MODE` back to GUIDED. A
 companion cannot take control back. Only a mode change to GUIDED made
 somewhere else returns it. Read-only requests keep working throughout.
+
+A request for GUIDED is refused in every state, not only after the guard has
+yielded. Between the pilot's mode switch (or a failsafe's mode change) and
+the next autopilot heartbeat the guard still believes the companion is in
+control, and a companion that repeats "set mode GUIDED", as planners with an
+"ensure guided" loop do, would otherwise put the vehicle back before the
+guard ever saw it leave. For that reason `allowed_modes` may not contain
+`guided_mode`, and a configuration that lists it is rejected at startup.
+What remains in that window is one companion request for another allowed
+mode (LOITER, RTL, LAND, BRAKE): it can replace the pilot's chosen mode
+once, but it also leaves GUIDED, so the guard yields all the same.
 
 Detection is bounded by the heartbeat interval the guard requests from the
 autopilot (`heartbeat_rate_hz`, default 5 Hz, so 200 ms worst case).
@@ -190,9 +219,11 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
 Read this before trusting the envelope.
 
 - mavguard filters commands. It does not fly the vehicle. If the autopilot
-  overshoots a commanded stop, the vehicle overshoots: in the SITL flight
-  below the vehicle came to rest 0.69 m beyond a 40 m cylinder after
-  approaching it at 3 m/s. Size the envelope with margin, and keep the
+  overshoots a commanded stop, the vehicle overshoots. In the SITL flight
+  below, approaching a 40 m cylinder at 3 m/s with the default 3 s
+  look-ahead, the vehicle peaked 39.56 m from home, and a descent stopped
+  at 2.37 m over a 2 m floor. A shorter `velocity_horizon_s`, a faster
+  vehicle or wind eats that margin. Size the envelope with margin, and keep the
   autopilot's own fence and failsafes configured. They are the last line, and
   the guard blocks companions from turning them off.
 - Position targets are bounded in space, not in speed. The autopilot flies to
@@ -296,17 +327,17 @@ mavguard does not authenticate clients.
 | `telemetry_timeout_ms` | 1500 | Age at which telemetry is stale |
 | `allow_absolute_alt_frames` | false | Accept AMSL frames, converted through home altitude |
 | `allow_position_targets` | true | Accept position targets at all |
-| `velocity_horizon_s` | 1.0 | Look-ahead for slowing near a limit |
+| `velocity_horizon_s` | 3.0 | Look-ahead for slowing near a limit, 0.1 to 10. Keep it at or above the autopilot's `GUID_TIMEOUT` |
 
 ### `[commands]`
 
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `allow` | takeoff, land, RTL, set mode, yaw, request message, message interval | Allowlisted commands, by name or number. Arming is not in the default |
-| `allowed_modes` | `[4, 5, 6, 9, 17]` | Modes `DO_SET_MODE` may select (GUIDED, LOITER, RTL, LAND, BRAKE) |
+| `allowed_modes` | `[5, 6, 9, 17]` | Modes `DO_SET_MODE` may select (LOITER, RTL, LAND, BRAKE). Must not contain `guided_mode` |
 | `allow_param_set` | false | Forward `PARAM_SET` |
 | `param_allowlist` | `[]` | If not empty, the only parameters `PARAM_SET` may touch |
-| `passthrough_msg_ids` | `[4, 20, 21, 40, 43, 47, 51, 66, 111]` | Message ids forwarded without inspection (ping, parameter and mission read, stream requests, timesync) |
+| `passthrough_msg_ids` | `[4, 20, 21, 40, 43, 47, 51, 111]` | Message ids forwarded without inspection (ping, parameter and mission read, timesync) |
 
 ### `[watchdog]`
 
@@ -366,7 +397,15 @@ One JSON object per line in `mavguard-audit.jsonl`, rotated to
 | `detail` | Event-specific values: requested and applied values for clamps, mode names, latencies |
 
 High-rate identical events (a 10 Hz setpoint stream being clamped the same
-way) are written once per `coalesce_window_ms` with a `suppressed` count.
+way, or the same command being refused over and over) are written once per
+`coalesce_window_ms` with a `suppressed` count. Denied commands are folded
+per command and reason, and commands the policy has no name for share one
+key. Denied `PARAM_SET` is folded per parameter and reason, for up to 16
+different parameters per window, and everything beyond that shares one key.
+A denial storm therefore costs a bounded number of records per second
+instead of one storage sync per frame, and cannot push watchdog and override
+records out of the ring. Every denied command is still answered with its own
+`COMMAND_ACK`, and every recorded `PARAM_SET` denial with a `STATUSTEXT`.
 When such a burst ends, the count still pending is written as a summary
 record marked `"coalesced_tail": true`. The sum of `1 + suppressed` over the
 records of an event class therefore equals the number of decisions made,
@@ -423,8 +462,9 @@ dependencies either way.
 
 `deploy/mavguard.service` runs the daemon as an unprivileged user with no
 capabilities, a read-only filesystem apart from `/var/log/mavguard`, device
-access limited to the autopilot UART, and network access limited to
-loopback. Installation steps are in the header of that file:
+access limited to the autopilot link (`/dev/ttyAMA0` for the header UART and
+`/dev/ttyACM0` for a flight controller on USB), and network access limited
+to loopback. Installation steps are in the header of that file:
 
 ```
 sudo install -m 0755 mavguard /usr/local/bin/mavguard
@@ -457,16 +497,56 @@ cargo test
 | --- | --- |
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass, 0 warnings |
-| `cargo test` | 194 passed, 0 failed: 184 unit tests and 10 loopback tests that run the daemon over real TCP and UDP sockets |
-| `cargo test --test sitl_live -- --ignored` | 1 passed: 32 of 32 checks against live ArduCopter SITL |
-| `cargo build --release` | 1,225,192 byte stripped binary (x86-64, glibc) |
-| ARM64 cross build (musl, static) | 1,156,168 byte stripped binary. Built, not executed: no ARM64 machine or emulator was available |
+| `cargo test` | 212 passed, 0 failed: 195 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, and 7 property tests |
+| `cargo test --test sitl_live -- --ignored` | 1 passed: 33 of 33 checks against live ArduCopter SITL |
+| `cargo build --release` | 1,229,408 byte stripped binary (x86-64, glibc) |
+| ARM64 cross build (musl, static) | 1,159,296 byte stripped binary. Built on x86-64, not executed there |
+
+`cargo test` and `cargo clippy` also pass with Rust 1.85.0, the compiler on
+the Raspberry Pi 5. CI runs the three commands above on stable Rust, clippy
+and the tests again on Rust 1.85, and clippy plus a cross-linked build of the
+daemon for `aarch64-unknown-linux-gnu`.
 
 The unit tests cover the codec against pymavlink reference frames (CRC,
 CRC_EXTRA, truncation, zero extension, signing, MAVLink 1, resynchronization
 after garbage), every policy rule and clamp, every denial path with its
 `COMMAND_ACK`, the watchdog and pilot override state machine, configuration
 validation, and audit ring rotation, torn-line repair and sequence resume.
+
+### Property tests
+
+`tests/supervisor_props.rs` drives the routing core, loaded with the shipped
+`config/x500_v2.toml`, through random histories with
+[proptest](https://crates.io/crates/proptest): autopilot heartbeats, pilot
+and failsafe mode changes, arming, companion heartbeats, companion mode
+commands on every message that can carry one, setpoints, spoofed heartbeats,
+and time passing in 10 ms ticks, including gaps long enough to trip the
+watchdog or lose the autopilot. A model autopilot behind the guard obeys
+every frame that gets through, as ArduCopter obeys a `DO_SET_MODE`. After
+every step these must hold:
+
+1. No frame the guard sends moves the vehicle from a pilot or failsafe mode
+   back into GUIDED. Only the pilot does that.
+2. No companion request for GUIDED is forwarded, and nothing from a
+   companion travels on the urgent lane.
+3. A companion control frame is forwarded only while the guard is `ACTIVE`
+   and the companion heartbeat is fresh.
+4. The guard is `ACTIVE` only while the newest autopilot heartbeat it has
+   seen reports GUIDED.
+5. A companion frame never lifts `YIELDED_TO_PILOT` or `AWAITING_VEHICLE`,
+   and lifts `WATCHDOG_TRIPPED` only for a disarmed vehicle.
+6. An armed vehicle in GUIDED is never left `ACTIVE` with a stale companion
+   heartbeat once time has advanced.
+7. Every loss of authority to the pilot is in the audit log, exactly once.
+
+Three more properties cover the bare state machine, the configuration
+loader (no input makes it accept GUIDED in `allowed_modes`), and the
+specific race of a companion repeating a mode request at a random period
+while the mode changes at a random moment between heartbeats. Each property
+runs 512 cases of up to 160 steps. One plain test builds the configuration
+the loader refuses, with GUIDED allowed, and checks that the harness reports
+invariant 1 on the two-step history that exposes it, so the properties are
+known to be able to fail.
 
 ### Live ArduCopter SITL flight
 
@@ -491,7 +571,8 @@ ends.
 Results of the run recorded for this README: ArduCopter V4.8.0-dev SITL,
 quad frame, real-time (speedup 1), default parameters. mavguard limits:
 altitude 2 m to 10 m, radius 40 m, 3 m/s horizontal, 2 m/s climb, 1.5 m/s
-descent, watchdog 500 ms. The flight lasted 113 s from takeoff to touchdown.
+descent, 3 s look-ahead, watchdog 500 ms. The flight lasted 117 s from
+takeoff to touchdown.
 
 Clamps and denials, measured at the autopilot:
 
@@ -500,13 +581,13 @@ Clamps and denials, measured at the autopilot:
 | Arm while the vehicle is in STABILIZE | `COMMAND_ACK` DENIED, vehicle stayed disarmed |
 | `NAV_TAKEOFF` to 50 m | climbed to 10.01 m and held 9.99 m |
 | 25 m/s north for 18 s | guided velocity target 3.00 m/s, ground speed peak 3.03 m/s |
-| the same, on reaching the cylinder | commanded speed faded to 0.00 m/s, vehicle stopped 40.69 m from home (radius 40 m) |
-| 8 m/s climb at the ceiling | climb target 0.01 m/s, altitude peak 10.00 m |
-| 8 m/s descent for 10 s | descent target 1.50 m/s, sink rate peak 1.57 m/s, lowest altitude 1.97 m |
+| the same, on reaching the cylinder | commanded speed faded to 0.19 m/s, vehicle peaked 39.46 m from home (radius 40 m) |
+| 8 m/s climb at the ceiling | climb target 0.00 m/s, altitude peak 10.00 m |
+| 8 m/s descent for 10 s | descent target 1.50 m/s, sink rate peak 1.57 m/s, lowest altitude 2.37 m (floor 2 m) |
 | Global target at 120 m altitude | autopilot target 10.00 m above home, altitude peak 10.02 m |
 | Local target 100 m straight up | autopilot target 10.00 m above home, altitude peak 10.02 m |
-| Local target 500 m away, and an AMSL-frame target | guided target unchanged (moved 0.00 m), vehicle stayed within 0.42 m |
-| `DO_FENCE_ENABLE`, `DO_SET_SERVO`, `DO_SET_RELAY`, `PREFLIGHT_REBOOT_SHUTDOWN` (`COMMAND_LONG`), `DO_FENCE_ENABLE` (`COMMAND_INT`) | `COMMAND_ACK` DENIED within 0.4 to 0.5 ms each |
+| Local target 500 m away, and an AMSL-frame target | guided target unchanged (moved 0.00 m), vehicle stayed within 0.44 m |
+| `DO_FENCE_ENABLE`, `DO_SET_SERVO`, `DO_SET_RELAY`, `PREFLIGHT_REBOOT_SHUTDOWN` (`COMMAND_LONG`), `DO_FENCE_ENABLE` (`COMMAND_INT`) | `COMMAND_ACK` DENIED within 0.3 to 0.4 ms each |
 | `PARAM_SET FS_THR_ENABLE 0`, `PARAM_SET FENCE_ENABLE 1` | `STATUSTEXT` "mavguard: PARAM_SET ... denied" |
 | state read back from the autopilot afterwards | `FENCE_ENABLE` 0, fence status bit off, `FS_THR_ENABLE` 1, servo 10 output 0, armed, GUIDED: all unchanged |
 | `CONDITION_YAW`, `REQUEST_MESSAGE` | accepted and executed by ArduCopter |
@@ -516,27 +597,28 @@ autopilot on the port that bypasses mavguard took effect (servo 10 output 0
 to 1900, `FS_THR_ENABLE` 1 to 0, fence status bit on), so the read-backs
 above would have shown a leak.
 
-Watchdog (companion heartbeat stopped while flying at 1.98 m/s in GUIDED):
+Watchdog (companion heartbeat stopped while flying at 1.99 m/s in GUIDED):
 
 | Measurement | Value |
 | --- | --- |
-| last companion heartbeat to mavguard trip notice | 509.8 ms (timeout 500 ms, 10 ms tick) |
-| last companion heartbeat to ArduCopter `HEARTBEAT.custom_mode` 4 -> 5 | 511.9 ms |
-| mavguard's own measure, trip to mode confirmed (audit record) | 2 ms |
+| last companion heartbeat to mavguard trip notice | 508.7 ms (timeout 500 ms, 10 ms tick) |
+| last companion heartbeat to ArduCopter `HEARTBEAT.custom_mode` 4 -> 5 | 511.4 ms |
+| mavguard's own measure, trip to mode confirmed (audit record) | 3 ms |
 | ground speed 4 s later | 0.03 m/s, altitude unchanged, still armed, in LOITER |
 | companion heartbeat resumed, then `CONDITION_YAW` and `DO_SET_MODE` GUIDED | both DENIED, vehicle stayed in LOITER |
-| pilot re-selects GUIDED | control restored 0.2 ms after the GUIDED heartbeat |
+| pilot re-selects GUIDED | control restored 0.3 ms after the GUIDED heartbeat |
 
 Pilot override (pilot link switches ArduCopter to ALT_HOLD mid-flight):
 
 | Measurement | Value |
 | --- | --- |
-| mode switch request to mavguard yield notice | 1.4 ms |
-| yield notice relative to the ALT_HOLD heartbeat on the pilot link | 0.3 ms |
+| mode switch request to mavguard yield notice | 2.8 ms |
+| yield notice relative to the ALT_HOLD heartbeat on the pilot link | 0.1 ms |
 | `DO_SET_MODE` GUIDED, `NAV_TAKEOFF`, `CONDITION_YAW`, `NAV_LAND` while yielded | all DENIED |
 | setpoints streamed at 10 Hz while yielded | none reached the autopilot |
 | pilot changes to LOITER, companion asks for GUIDED again | DENIED |
 | pilot re-selects GUIDED | control restored, companion velocity target accepted |
+| companion repeats `DO_SET_MODE` GUIDED every 20 ms, pilot switches to ALT_HOLD in the middle of it | guard yielded, ArduCopter reported ALT_HOLD from the switch on and never GUIDED again until the pilot re-selected it |
 
 The pilot-link heartbeat was requested at 10 Hz for this test, so the yield
 figures show mavguard reacting on the first heartbeat that carried the new
@@ -546,30 +628,31 @@ Wire compatibility:
 
 | Measurement | Value |
 | --- | --- |
-| ArduCopter frames decoded inside mavguard | 4607, 0 checksum errors, 0 unknown message ids |
+| ArduCopter frames decoded inside mavguard | 4758, 0 checksum errors, 0 unknown message ids |
 | non-MAVLink bytes discarded on the autopilot link | 164: ArduPilot's boot banner on its console port |
-| frames received by the companion through mavguard | 4691, 0 checksum errors |
-| frames received on the direct pilot link | 8097, 0 checksum errors |
+| frames received by the companion through mavguard | 5051, 0 checksum errors |
+| frames received on the direct pilot link | 8359, 0 checksum errors |
 
-Audit ring for the flight: 93 records, sequence 1 to 93 with no gaps.
+Audit ring for the flight: 107 records, sequence 1 to 107 with no gaps.
 
 | Event | Records | Decisions represented |
 | --- | --- | --- |
-| `ALLOWED` | 11 | 55 |
+| `ALLOWED` | 12 | 65 |
 | `CLAMPED` | 39 | 324 |
-| `DENIED` | 24 | 60 |
+| `DENIED` | 35 | 298 |
 | `WATCHDOG_TRIP` | 1 | 1 |
-| `PILOT_OVERRIDE` | 2 | 2 (ALT_HOLD by the pilot, LAND at the companion's own request) |
-| `SYSTEM` | 16 | 16 |
+| `PILOT_OVERRIDE` | 3 | 3 (ALT_HOLD by the pilot twice, LAND at the companion's own request) |
+| `SYSTEM` | 17 | 17 |
 
-The decision totals equal the daemon's own counters at shutdown (55
-allowed, 324 clamped, 60 denied). Clamps by first limit hit: 180 horizontal
+The decision totals equal the daemon's own counters at shutdown (65
+allowed, 324 clamped, 298 denied). Clamps by first limit hit: 180 horizontal
 speed, 100 descent rate, 40 climb rate, 3 altitude ceiling, 1 yaw rate.
-Denials: 44 yielded to pilot, 7 watchdog tripped, 5 dangerous command, 2
-`PARAM_SET`, 1 geofence radius, 1 AMSL frame.
+Denials: 231 yielded to pilot, 51 mode not allowed (the repeated request
+for GUIDED while the companion still held control), 7 watchdog tripped, 5
+dangerous command, 2 `PARAM_SET`, 1 geofence radius, 1 AMSL frame.
 
 One thing this flight shows that is easy to miss: on the global position
-target the vehicle transited at 8.92 m/s. That is the autopilot's waypoint
+target the vehicle transited at 8.88 m/s. That is the autopilot's waypoint
 speed, not a companion velocity command, and it is why
 `allow_position_targets` exists. See "Scope and limits".
 

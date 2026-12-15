@@ -334,7 +334,7 @@ impl Parser {
         if avail.len() < total {
             return Candidate::NeedMore;
         }
-        let msgid = avail[7] as u32 | (avail[8] as u32) << 8 | (avail[9] as u32) << 16;
+        let msgid = avail[7] as u32 | ((avail[8] as u32) << 8) | ((avail[9] as u32) << 16);
         let wire_crc = u16::from_le_bytes([avail[body_end], avail[body_end + 1]]);
         let verified = match msg_info(msgid) {
             Some(info) => {

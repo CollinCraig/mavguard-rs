@@ -13,8 +13,10 @@
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now mavguard
 #
-# If the flight controller is on a different device, change DeviceAllow below
-# to match the [link] fc setting in the configuration file.
+# DeviceAllow below covers the GPIO header UART (/dev/ttyAMA0) and a flight
+# controller connected over USB (/dev/ttyACM0). If the flight controller is on
+# any other device, add it there to match the [link] fc setting in the
+# configuration file.
 
 [Unit]
 Description=mavguard MAVLink safety supervisor
@@ -56,9 +58,10 @@ PrivateTmp=yes
 ProtectProc=invisible
 ProcSubset=pid
 
-# Devices: only the flight controller UART
+# Devices: only the flight controller, on the header UART or on USB CDC
 DevicePolicy=closed
 DeviceAllow=/dev/ttyAMA0 rw
+DeviceAllow=/dev/ttyACM0 rw
 
 # Network: companion endpoints live on loopback. Widen IPAddressAllow only if
 # the configuration really binds a non-loopback address.

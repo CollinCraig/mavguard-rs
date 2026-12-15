@@ -55,8 +55,11 @@ allow_absolute_alt_frames = false
 # vehicle, or set this to false to accept velocity setpoints only.
 allow_position_targets = true
 
-# Look-ahead used to slow velocity setpoints before a limit is reached.
-velocity_horizon_s = 1.0
+# Look-ahead used to slow velocity setpoints before a limit is reached. Keep
+# it at or above the autopilot's GUID_TIMEOUT (ArduCopter default 3 s): the
+# autopilot keeps flying the last velocity target for that long after the
+# companion stops sending setpoints.
+velocity_horizon_s = 3.0
 
 [commands]
 # Default deny. Only these MAV_CMD ids are forwarded, each through a
@@ -75,8 +78,11 @@ allow = [
 ]
 
 # ArduCopter custom modes the companion may request:
-# 4 GUIDED, 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE.
-allowed_modes = [4, 5, 6, 9, 17]
+# 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE.
+# GUIDED (guided_mode) is refused here at load time: a companion that could
+# request it would be able to undo a pilot mode switch or a failsafe. Only
+# the pilot or ground station puts the vehicle into GUIDED.
+allowed_modes = [5, 6, 9, 17]
 
 # Parameter writes from the companion side are refused.
 allow_param_set = false
@@ -85,8 +91,9 @@ param_allowlist = []
 # Message ids forwarded without inspection (read-only requests and protocol
 # housekeeping): PING, PARAM_REQUEST_READ, PARAM_REQUEST_LIST,
 # MISSION_REQUEST, MISSION_REQUEST_LIST, MISSION_ACK, MISSION_REQUEST_INT,
-# REQUEST_DATA_STREAM, TIMESYNC.
-passthrough_msg_ids = [4, 20, 21, 40, 43, 47, 51, 66, 111]
+# TIMESYNC. REQUEST_DATA_STREAM (66) cannot be listed: it can switch off the
+# telemetry mavguard depends on. Use SET_MESSAGE_INTERVAL instead.
+passthrough_msg_ids = [4, 20, 21, 40, 43, 47, 51, 111]
 
 [watchdog]
 # The companion must send HEARTBEAT faster than this. 500 ms needs a

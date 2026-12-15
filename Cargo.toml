@@ -24,6 +24,11 @@ tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "ma
 tokio-serial = { version = "5.4", default-features = false }
 toml = "0.8"
 
+[dev-dependencies]
+# Pinned: later 1.x releases need a newer compiler than the Rust 1.85 this
+# crate is built and tested with on the Raspberry Pi 5.
+proptest = { version = "=1.6.0", default-features = false, features = ["std"] }
+
 [profile.release]
 opt-level = 3
 lto = true

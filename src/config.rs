@@ -28,9 +28,14 @@ pub const DEFAULT_ALLOW: &[u16] = &[
     cmd::SET_MESSAGE_INTERVAL,
 ];
 
-/// ArduCopter modes a companion may request by default: GUIDED, LOITER, RTL,
-/// LAND, BRAKE.
-pub const DEFAULT_ALLOWED_MODES: &[u32] = &[4, 5, 6, 9, 17];
+/// ArduCopter modes a companion may request by default: LOITER, RTL, LAND,
+/// BRAKE.
+///
+/// The guided mode is deliberately absent and is rejected if configured. A
+/// companion that could request it would be able to pull the vehicle back out
+/// of a pilot mode switch or a failsafe mode change between two autopilot
+/// heartbeats, before the supervisor has seen the change and yielded.
+pub const DEFAULT_ALLOWED_MODES: &[u32] = &[5, 6, 9, 17];
 
 /// Configuration error with a message suitable for the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,7 +129,9 @@ fn default_telemetry_timeout() -> u64 {
     1500
 }
 fn default_horizon() -> f64 {
-    1.0
+    // ArduCopter keeps flying the last velocity target for GUID_TIMEOUT
+    // (3 s by default) after the companion stops sending setpoints.
+    3.0
 }
 
 #[derive(Debug, Deserialize)]
@@ -401,6 +408,16 @@ impl Config {
         if w.watchdog_fallback_mode == w.guided_mode {
             return err("[watchdog] watchdog_fallback_mode must differ from guided_mode");
         }
+        if c.allowed_modes
+            .as_deref()
+            .unwrap_or(DEFAULT_ALLOWED_MODES)
+            .contains(&w.guided_mode)
+        {
+            return err(format!(
+                "[commands] allowed_modes must not contain guided_mode ({}): a companion that can request it could reverse a pilot mode switch or a failsafe",
+                w.guided_mode
+            ));
+        }
 
         // ---- telemetry ----------------------------------------------------
         let t = &raw.telemetry;
@@ -575,6 +592,9 @@ dir = "audit"
         assert!(g.policy.limits.allow_position_targets);
         assert_eq!(g.policy.commands.allow, DEFAULT_ALLOW);
         assert_eq!(g.policy.commands.allowed_modes, DEFAULT_ALLOWED_MODES);
+        assert!(!DEFAULT_ALLOWED_MODES.contains(&g.supervisor.guided_mode));
+        assert!(!g.policy.commands.passthrough_msg_ids.contains(&66));
+        assert_eq!(g.policy.limits.velocity_horizon_s, 3.0);
         assert_eq!(g.policy.commands.passthrough_msg_ids, DEFAULT_PASSTHROUGH);
         assert_eq!(c.audit.max_files, 4);
         assert_eq!(c.audit.max_file_bytes, 8 * 1024 * 1024);
@@ -590,6 +610,15 @@ dir = "audit"
         assert!(lim.min_alt_m < lim.max_alt_m);
         assert!(lim.require_valid_telemetry);
         assert!(!c.guard.policy.commands.allow_param_set);
+        assert!(!c
+            .guard
+            .policy
+            .commands
+            .allowed_modes
+            .contains(&c.guard.supervisor.guided_mode));
+        assert!(!c.guard.policy.commands.passthrough_msg_ids.contains(&66));
+        // At least ArduCopter's default GUID_TIMEOUT.
+        assert!(lim.velocity_horizon_s >= 3.0);
         assert_eq!(c.guard.supervisor.companion_heartbeat_timeout_ms, 500);
         assert_eq!(c.guard.supervisor.fallback_mode, 5);
         assert!(c
@@ -695,7 +724,7 @@ dir = "audit"
 
     #[test]
     fn control_messages_cannot_be_passed_through() {
-        for id in [11, 23, 69, 70, 73, 76, 82, 84, 86, 110] {
+        for id in [11, 23, 66, 69, 70, 73, 76, 82, 84, 86, 110] {
             let e = error_of(with(&format!("[commands]\npassthrough_msg_ids = [{id}]")));
             assert!(e.contains("control path"), "{id}: {e}");
         }
@@ -729,6 +758,18 @@ dir = "audit"
         );
         assert!(error_of(with("[identity]\nguard_compid = 0")).contains("non-zero"));
         assert!(error_of(with("[watchdog]\nwatchdog_fallback_mode = 4")).contains("differ"));
+        // The guided mode can never be requested by a companion, whatever
+        // number the operator assigns to it.
+        assert!(error_of(with("[commands]\nallowed_modes = [4, 5, 6]")).contains("guided_mode"));
+        assert!(error_of(with(
+            "[watchdog]\nguided_mode = 6\nwatchdog_fallback_mode = 5"
+        ))
+        .contains("guided_mode"));
+        assert!(with("[commands]\nallowed_modes = [5, 6, 9, 17]").is_ok());
+        assert!(with(
+            "[commands]\nallowed_modes = [4, 5]\n[watchdog]\nguided_mode = 20\nwatchdog_fallback_mode = 5"
+        )
+        .is_ok());
         assert!(
             error_of(with("[watchdog]\ncompanion_heartbeat_timeout_ms = 5"))
                 .contains("at least 50")

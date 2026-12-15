@@ -101,6 +101,11 @@ pub struct GuardConfig {
 pub enum Output {
     /// Send to the flight controller.
     ToFc(Vec<u8>),
+    /// Send to the flight controller ahead of everything queued as
+    /// [`Output::ToFc`]. Used only for the guard's own safety actions (the
+    /// watchdog's zero-velocity setpoint and fallback mode command), so that
+    /// a flood of forwarded companion traffic cannot delay or drop them.
+    ToFcUrgent(Vec<u8>),
     /// Send to one companion peer, or to all when `peer` is `None`.
     ToCompanion {
         /// Destination peer.
@@ -144,6 +149,9 @@ pub struct Guard {
     next_heartbeat_ms: u64,
     next_stats_ms: u64,
     next_tail_flush_ms: u64,
+    telemetry_was_fresh: bool,
+    param_keys: Vec<u32>,
+    param_keys_since_ms: u64,
 }
 
 const STREAM_REFRESH_MS: u64 = 10_000;
@@ -157,6 +165,20 @@ const TAIL_FLUSH_MS: u64 = 100;
 const CLASS_COMMAND_BASE: u32 = 0x0100_0000;
 /// Coalescer class shared by all messages outside the message table.
 const CLASS_UNKNOWN_MSG: u32 = u32::MAX;
+/// Coalescer class shared by all commands the policy has no name for, so
+/// that a sweep over the 16-bit command space cannot create one audit record
+/// per id.
+const CLASS_UNKNOWN_COMMAND: u32 = u32::MAX - 1;
+/// Coalescer classes for denied PARAM_SET, one per parameter name (the low
+/// 24 bits are a hash of the name).
+const CLASS_PARAM_BASE: u32 = 0x0200_0000;
+/// Coalescer class for denied PARAM_SET once [`PARAM_KEYS_PER_WINDOW`]
+/// different names have been seen in the current window.
+const CLASS_PARAM_OVERFLOW: u32 = u32::MAX - 2;
+/// Different parameter names that get their own audit record and STATUSTEXT
+/// within one coalescing window. Far more than a tool that was refused a few
+/// writes needs, and a hard bound on what a sweep over names can cost.
+const PARAM_KEYS_PER_WINDOW: usize = 16;
 
 impl Guard {
     /// Create the core. `now_ms` is the monotonic start time.
@@ -179,6 +201,9 @@ impl Guard {
             next_heartbeat_ms: now_ms,
             next_stats_ms,
             next_tail_flush_ms: now_ms,
+            telemetry_was_fresh: false,
+            param_keys: Vec::new(),
+            param_keys_since_ms: now_ms,
         }
     }
 
@@ -243,7 +268,7 @@ impl Guard {
         .ok()
     }
 
-    fn command_to_fc(&mut self, command: u16, params: [f32; 7], out: &mut Vec<Output>) {
+    fn command_frame(&mut self, command: u16, params: [f32; 7]) -> Option<Vec<u8>> {
         let msg = CommandLong {
             params,
             command,
@@ -251,7 +276,11 @@ impl Guard {
             target_component: self.cfg.supervisor.vehicle_compid,
             confirmation: 0,
         };
-        if let Some(bytes) = self.frame_to_fc(id::COMMAND_LONG, &msg.encode()) {
+        self.frame_to_fc(id::COMMAND_LONG, &msg.encode())
+    }
+
+    fn command_to_fc(&mut self, command: u16, params: [f32; 7], out: &mut Vec<Output>) {
+        if let Some(bytes) = self.command_frame(command, params) {
             out.push(Output::ToFc(bytes));
         }
     }
@@ -428,6 +457,28 @@ impl Guard {
         self.audit.record(ev);
     }
 
+    /// Coalescer class for a denied PARAM_SET of `name`.
+    fn param_class(&mut self, name: &str, now_ms: u64) -> u32 {
+        if now_ms.saturating_sub(self.param_keys_since_ms) >= self.cfg.coalesce_window_ms {
+            self.param_keys.clear();
+            self.param_keys_since_ms = now_ms;
+        }
+        // FNV-1a, folded to 24 bits.
+        let mut h: u32 = 0x811C_9DC5;
+        for b in name.bytes() {
+            h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+        }
+        let class = CLASS_PARAM_BASE | ((h ^ (h >> 24)) & 0x00FF_FFFF);
+        if self.param_keys.contains(&class) {
+            class
+        } else if self.param_keys.len() < PARAM_KEYS_PER_WINDOW {
+            self.param_keys.push(class);
+            class
+        } else {
+            CLASS_PARAM_OVERFLOW
+        }
+    }
+
     /// Record a denied command and answer it with COMMAND_ACK(DENIED).
     #[allow(clippy::too_many_arguments)]
     fn deny_command(
@@ -442,12 +493,30 @@ impl Guard {
         out: &mut Vec<Output>,
     ) {
         self.stats.denied += 1;
-        let ev = self
-            .msg_event(Kind::Denied, now_ms, code, frame)
-            .with_command(command, command_name(command))
-            .with("detail", detail)
-            .with("ack", "MAV_RESULT_DENIED");
-        self.audit.record(ev);
+        // Every denial is answered, but a burst of the same denial is folded
+        // into one record per window. Denied records are synced to storage
+        // one by one, so an unbounded stream of them would starve the audit
+        // writer and push watchdog and override records out of the ring.
+        let class = if command_name(command).is_some() {
+            CLASS_COMMAND_BASE + command as u32
+        } else {
+            CLASS_UNKNOWN_COMMAND
+        };
+        if let Some(suppressed) = self.coalescer.admit_from(
+            Kind::Denied,
+            class,
+            code,
+            now_ms,
+            Self::origin(frame, Some(command)),
+        ) {
+            let ev = self
+                .msg_event(Kind::Denied, now_ms, code, frame)
+                .with_command(command, command_name(command))
+                .with_suppressed(suppressed)
+                .with("detail", detail)
+                .with("ack", "MAV_RESULT_DENIED");
+            self.audit.record(ev);
+        }
 
         // The acknowledgement is sent on behalf of the component the command
         // was addressed to, which is what command-protocol clients match on.
@@ -847,8 +916,23 @@ impl Guard {
             }
             Err(d) => {
                 self.stats.denied += 1;
+                // One record and one STATUSTEXT per window, parameter and
+                // reason: a PARAM_SET flood must not turn into a storage-sync
+                // flood. A sweep over many names is folded into one shared
+                // key once the per-window budget of names is used up.
+                let class = self.param_class(&name, now_ms);
+                let Some(suppressed) = self.coalescer.admit_from(
+                    Kind::Denied,
+                    class,
+                    d.code,
+                    now_ms,
+                    Self::origin(&frame, None),
+                ) else {
+                    return;
+                };
                 let ev = self
                     .msg_event(Kind::Denied, now_ms, d.code, &frame)
+                    .with_suppressed(suppressed)
                     .with("param", name.clone())
                     .with("value", ps.param_value as f64)
                     .with("detail", d.detail);
@@ -890,14 +974,16 @@ impl Guard {
                     if let Some(bytes) =
                         self.frame_to_fc(id::SET_POSITION_TARGET_LOCAL_NED, &sp.encode())
                     {
-                        out.push(Output::ToFc(bytes));
+                        out.push(Output::ToFcUrgent(bytes));
                     }
                 }
                 Action::SendFallbackMode(mode) => {
                     let mut params = [0f32; 7];
                     params[0] = MAV_MODE_FLAG_CUSTOM_MODE_ENABLED as f32;
                     params[1] = mode as f32;
-                    self.command_to_fc(cmd::DO_SET_MODE, params, out);
+                    if let Some(bytes) = self.command_frame(cmd::DO_SET_MODE, params) {
+                        out.push(Output::ToFcUrgent(bytes));
+                    }
                 }
                 Action::Report(ev) => self.on_supervisor_event(ev, now_ms, out),
             }
@@ -1010,6 +1096,20 @@ impl Guard {
         }
 
         let vehicle_present = self.state() != State::AwaitingVehicle;
+        // The moment position telemetry goes stale, ask for the streams
+        // again instead of waiting for the periodic refresh: whatever
+        // stopped them (an autopilot reboot, another link reconfiguring the
+        // streams) should cost at most one retry interval of refused motion.
+        let fresh = self.policy.telemetry_fresh(now_ms);
+        if self.telemetry_was_fresh && !fresh {
+            self.next_stream_request_ms = self.next_stream_request_ms.min(now_ms);
+            self.system_event(
+                now_ms,
+                "telemetry_stale",
+                json!({"timeout_ms": self.cfg.policy.limits.telemetry_timeout_ms}),
+            );
+        }
+        self.telemetry_was_fresh = fresh;
         if self.cfg.request_streams && vehicle_present {
             if now_ms >= self.next_stream_request_ms {
                 let pos_us = 1_000_000.0 / self.cfg.position_rate_hz;
@@ -1239,7 +1339,16 @@ pub(crate) mod tests {
     fn to_fc(out: &[Output]) -> Vec<Frame> {
         out.iter()
             .filter_map(|o| match o {
-                Output::ToFc(b) => Some(parse(b)),
+                Output::ToFc(b) | Output::ToFcUrgent(b) => Some(parse(b)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn urgent(out: &[Output]) -> Vec<Frame> {
+        out.iter()
+            .filter_map(|o| match o {
+                Output::ToFcUrgent(b) => Some(parse(b)),
                 _ => None,
             })
             .collect()
@@ -2207,6 +2316,509 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(stats.len(), 1);
         assert_eq!(stats[0].detail["denied"], 0);
+    }
+
+    // ---- regression: authority cannot be taken back ------------------------
+
+    fn set_mode(mode: u32) -> [u8; CommandLong::LEN] {
+        let mut p = [0f32; 7];
+        p[0] = 1.0;
+        p[1] = mode as f32;
+        command_long(cmd::DO_SET_MODE, p)
+    }
+
+    /// The shipped configuration, driven against a model autopilot that obeys
+    /// every mode command it receives, as ArduCopter does.
+    ///
+    /// The companion repeats DO_SET_MODE(GUIDED) and a velocity setpoint
+    /// every 20 ms, the way an "ensure guided" loop in a planner does. Midway
+    /// the vehicle leaves GUIDED without the companion asking: a pilot mode
+    /// switch, or a failsafe that sets the mode once. Autopilot heartbeats
+    /// arrive at 5 Hz, so the guard learns of the change up to 200 ms late.
+    /// In that window nothing the companion sends may put the vehicle back.
+    fn guided_spam_cannot_undo(mode_after: u32) {
+        let cfg = crate::config::Config::from_toml(include_str!("../config/x500_v2.toml"))
+            .expect("shipped configuration")
+            .guard;
+        let guided = cfg.supervisor.guided_mode;
+        let mut r = Rig::new(cfg);
+        r.fc(
+            id::HOME_POSITION,
+            &HomePosition {
+                latitude: HOME_LAT,
+                longitude: HOME_LON,
+                altitude: 584_000,
+            }
+            .encode(),
+        );
+        r.refresh();
+        r.fc(id::HEARTBEAT, &hb(guided, true).encode());
+        assert_eq!(r.guard.state(), State::Active);
+
+        const SWITCH_MS: u64 = 1020;
+        const SEEN_MS: u64 = 1200;
+        let mut vehicle_mode = guided;
+        let mut companion_mode_frames = 0;
+        let mut setpoints_before = 0;
+        let mut setpoints_after = 0;
+        for t in (20..=4000u64).step_by(20) {
+            r.now = t;
+            if t == SWITCH_MS {
+                vehicle_mode = mode_after;
+            }
+            if t % 100 == 0 {
+                r.refresh();
+            }
+            if t % 200 == 0 {
+                r.fc(id::HEARTBEAT, &hb(vehicle_mode, true).encode());
+            }
+            let mut out = r.companion(id::COMMAND_LONG, &set_mode(guided));
+            out.extend(r.companion(
+                id::SET_POSITION_TARGET_LOCAL_NED,
+                &velocity_setpoint(1.0, 0.0, 0.0),
+            ));
+            out.extend(r.tick());
+            for f in to_fc(&out) {
+                let from_companion = (f.sysid, f.compid) == COMP;
+                match f.msgid {
+                    id::COMMAND_LONG => {
+                        let c = CommandLong::decode(&f.payload_padded());
+                        if c.command == cmd::DO_SET_MODE {
+                            assert!(!from_companion, "t={t}: companion mode command forwarded");
+                            companion_mode_frames += usize::from(from_companion);
+                            // The model autopilot obeys.
+                            vehicle_mode = c.params[1] as u32;
+                        }
+                    }
+                    id::SET_POSITION_TARGET_LOCAL_NED if from_companion => {
+                        if t < SEEN_MS {
+                            setpoints_before += 1;
+                        } else {
+                            setpoints_after += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if t >= SWITCH_MS {
+                assert_eq!(
+                    vehicle_mode,
+                    mode_after,
+                    "t={t}: the vehicle was pulled out of {}",
+                    copter_mode_name(mode_after)
+                );
+            }
+        }
+
+        assert_eq!(companion_mode_frames, 0);
+        assert!(setpoints_before > 0, "the companion was flying before");
+        assert_eq!(
+            setpoints_after, 0,
+            "no setpoint is forwarded once the heartbeat shows the new mode"
+        );
+        assert_eq!(r.guard.state(), State::YieldedToPilot);
+        let overrides = r.events(Kind::PilotOverride);
+        assert_eq!(overrides.len(), 1);
+        assert_eq!(overrides[0].mono_ms, SEEN_MS);
+        assert_eq!(overrides[0].detail["to_mode"], mode_after);
+        assert_eq!(overrides[0].detail["cause"], "pilot_or_failsafe");
+        // Every refused mode request is on record, folded into bursts.
+        let refused: u32 = r
+            .events(Kind::Denied)
+            .iter()
+            .filter(|e| e.command == Some(cmd::DO_SET_MODE))
+            .map(|e| 1 + e.suppressed.unwrap_or(0))
+            .sum();
+        r.guard.flush_audit(r.now);
+        let refused_total: u32 = r
+            .events(Kind::Denied)
+            .iter()
+            .filter(|e| e.command == Some(cmd::DO_SET_MODE))
+            .map(|e| 1 + e.suppressed.unwrap_or(0))
+            .sum();
+        assert!(refused > 0);
+        assert_eq!(refused_total, 200, "one refusal per mode request sent");
+    }
+
+    #[test]
+    fn guided_mode_spam_cannot_undo_a_pilot_mode_switch() {
+        // LOITER, ALT_HOLD, STABILIZE, POSHOLD.
+        for mode in [5, 2, 0, 16] {
+            guided_spam_cannot_undo(mode);
+        }
+    }
+
+    #[test]
+    fn guided_mode_spam_cannot_undo_a_failsafe() {
+        // RTL (radio, battery, fence), LAND (EKF, battery), SMART_RTL, BRAKE.
+        for mode in [6, 9, 21, 17] {
+            guided_spam_cannot_undo(mode);
+        }
+    }
+
+    #[test]
+    fn guided_mode_request_is_denied_in_every_state() {
+        // Active.
+        let mut r = Rig::flying();
+        let out = r.companion(id::COMMAND_LONG, &set_mode(4));
+        expect_denied_ack(&out, cmd::DO_SET_MODE);
+        assert_eq!(r.last_event().reason, "mode_not_allowed");
+        // Yielded.
+        r.now = 200;
+        r.fc(id::HEARTBEAT, &hb(5, true).encode());
+        assert_eq!(r.guard.state(), State::YieldedToPilot);
+        let out = r.companion(id::COMMAND_LONG, &set_mode(4));
+        expect_denied_ack(&out, cmd::DO_SET_MODE);
+        // Tripped.
+        let mut r = Rig::flying();
+        r.now = 501;
+        r.tick();
+        assert_eq!(r.guard.state(), State::WatchdogTripped);
+        let out = r.companion(id::COMMAND_LONG, &set_mode(4));
+        expect_denied_ack(&out, cmd::DO_SET_MODE);
+        // COMMAND_INT is the same command on another message.
+        let mut r = Rig::flying();
+        let int = CommandInt {
+            params: [1.0, 4.0, 0.0, 0.0],
+            x: 0,
+            y: 0,
+            z: 0.0,
+            command: cmd::DO_SET_MODE,
+            target_system: 1,
+            target_component: 1,
+            frame: 0,
+            current: 0,
+            autocontinue: 0,
+        };
+        let out = r.companion(id::COMMAND_INT, &int.encode());
+        expect_denied_ack(&out, cmd::DO_SET_MODE);
+    }
+
+    // ---- regression: telemetry streams cannot be muted ----------------------
+
+    /// REQUEST_DATA_STREAM payload: rate, target system, target component,
+    /// stream id, start/stop.
+    fn request_data_stream(stream: u8, rate: u16, start: bool) -> [u8; 6] {
+        let r = rate.to_le_bytes();
+        [r[0], r[1], 1, 1, stream, u8::from(start)]
+    }
+
+    #[test]
+    fn request_data_stream_is_denied_and_audited() {
+        const REQUEST_DATA_STREAM: u32 = 66;
+        // MAV_DATA_STREAM_ALL, _POSITION, _EXTRA1: stop, slow down, start.
+        for (stream, rate, start) in [
+            (0u8, 0u16, false),
+            (6, 0, false),
+            (6, 1, true),
+            (10, 4, true),
+        ] {
+            let mut r = Rig::flying();
+            let out = r.companion(
+                REQUEST_DATA_STREAM,
+                &request_data_stream(stream, rate, start),
+            );
+            assert!(out.is_empty(), "stream {stream}: nothing may be forwarded");
+            let ev = r.last_event();
+            assert_eq!(
+                (ev.kind, ev.reason.as_str()),
+                (Kind::Denied, "message_not_allowed")
+            );
+            assert_eq!(ev.msgid, Some(REQUEST_DATA_STREAM));
+            assert_eq!(ev.msg, Some("REQUEST_DATA_STREAM"));
+            assert_eq!((ev.src_sys, ev.src_comp), (Some(COMP.0), Some(COMP.1)));
+            assert_eq!(r.guard.stats().denied, 1);
+        }
+        // It is refused with the shipped configuration too, and an operator
+        // cannot put it back on the passthrough list.
+        let shipped = crate::config::Config::from_toml(include_str!("../config/x500_v2.toml"))
+            .unwrap()
+            .guard;
+        assert!(!shipped.policy.commands.passthrough_msg_ids.contains(&66));
+        let mut r = Rig::new(shipped);
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        let out = r.companion(REQUEST_DATA_STREAM, &request_data_stream(6, 0, false));
+        assert!(to_fc(&out).is_empty());
+        assert_eq!(r.events(Kind::Denied).len(), 1);
+    }
+
+    #[test]
+    fn stale_telemetry_triggers_an_immediate_stream_request() {
+        let mut cfg = guard_config();
+        cfg.request_streams = true;
+        let mut r = Rig::new(cfg);
+        let stream_requests = |out: &[Output]| -> Vec<f32> {
+            to_fc(out)
+                .iter()
+                .map(|f| CommandLong::decode(&f.payload_padded()))
+                .filter(|c| c.command == cmd::SET_MESSAGE_INTERVAL)
+                .map(|c| c.params[0])
+                .collect()
+        };
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+        r.fc(id::HEARTBEAT, &hb(4, false).encode());
+        assert_eq!(stream_requests(&r.tick()).len(), 3, "initial request");
+        // Position keeps arriving: nothing more is asked for 10 s.
+        for t in (100..=2000u64).step_by(100) {
+            r.now = t;
+            r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+            r.fc(id::HEARTBEAT, &hb(4, false).encode());
+            assert!(stream_requests(&r.tick()).is_empty(), "t={t}");
+        }
+        // The position stream stops at t=2000. Heartbeats continue.
+        for t in (2100..=3500u64).step_by(100) {
+            r.now = t;
+            r.fc(id::HEARTBEAT, &hb(4, false).encode());
+            assert!(stream_requests(&r.tick()).is_empty(), "t={t}: still fresh");
+        }
+        // 1500 ms timeout: stale from t=3501. The next tick asks again,
+        // 6.5 s before the periodic refresh would have.
+        r.now = 3510;
+        assert_eq!(stream_requests(&r.tick()), vec![33.0, 32.0, 0.0]);
+        let ev = r.last_event();
+        assert_eq!(
+            (ev.kind, ev.reason.as_str()),
+            (Kind::System, "telemetry_stale")
+        );
+        // Retried every second while it stays stale, not on every tick.
+        r.now = 3520;
+        assert!(stream_requests(&r.tick()).is_empty());
+        r.now = 4510;
+        r.fc(id::HEARTBEAT, &hb(4, false).encode());
+        assert_eq!(stream_requests(&r.tick()).len(), 3);
+        assert_eq!(
+            r.events(Kind::System)
+                .iter()
+                .filter(|e| e.reason == "telemetry_stale")
+                .count(),
+            1,
+            "one record per loss, not per retry"
+        );
+    }
+
+    // ---- regression: envelope look-ahead covers the autopilot timeout -------
+
+    #[test]
+    fn shipped_horizon_stops_a_stale_setpoint_inside_the_fence() {
+        // ArduCopter keeps flying the last velocity target for GUID_TIMEOUT
+        // (3 s by default) after the companion stops sending setpoints.
+        const GUID_TIMEOUT_S: f64 = 3.0;
+        let cfg = crate::config::Config::from_toml(include_str!("../config/x500_v2.toml"))
+            .unwrap()
+            .guard;
+        let lim = cfg.policy.limits.clone();
+        assert!(lim.velocity_horizon_s >= GUID_TIMEOUT_S);
+
+        let forwarded = |north_m: f64, alt_m: f64, v: (f32, f32, f32)| {
+            let mut r = Rig::new(cfg.clone());
+            r.fc(
+                id::HOME_POSITION,
+                &HomePosition {
+                    latitude: HOME_LAT,
+                    longitude: HOME_LON,
+                    altitude: 584_000,
+                }
+                .encode(),
+            );
+            r.fc(
+                id::GLOBAL_POSITION_INT,
+                &gpi_at(north_m, 0.0, alt_m, 0).encode(),
+            );
+            r.companion(id::HEARTBEAT, &hb(0, false).encode());
+            r.fc(id::HEARTBEAT, &hb(4, true).encode());
+            let out = r.companion(
+                id::SET_POSITION_TARGET_LOCAL_NED,
+                &velocity_setpoint(v.0, v.1, v.2),
+            );
+            let fwd = to_fc(&out);
+            assert_eq!(fwd.len(), 1);
+            SetPositionTargetLocalNed::decode(&fwd[0].payload_padded())
+        };
+
+        // 5 m/s outward from 94.9 m, then silence: with a 1 s look-ahead the
+        // frame passed unchanged and the vehicle ended about 10 m outside.
+        let sp = forwarded(lim.max_radius_m - 5.1, 10.0, (5.0, 0.0, 0.0));
+        let end = lim.max_radius_m - 5.1 + sp.vx as f64 * GUID_TIMEOUT_S;
+        assert!(sp.vx > 0.0 && sp.vx < 5.0, "vx {}", sp.vx);
+        assert!(end <= lim.max_radius_m + 0.05, "ends at {end} m");
+
+        // Climbing 2 m/s from 4 m under the ceiling.
+        let sp = forwarded(0.0, lim.max_alt_m - 4.0, (0.0, 0.0, -2.0));
+        let end = lim.max_alt_m - 4.0 - sp.vz as f64 * GUID_TIMEOUT_S;
+        assert!(end <= lim.max_alt_m + 0.01, "ends at {end} m");
+
+        // Descending 1.5 m/s from 3 m above the floor.
+        let sp = forwarded(0.0, lim.min_alt_m + 3.0, (0.0, 0.0, 1.5));
+        let end = lim.min_alt_m + 3.0 - sp.vz as f64 * GUID_TIMEOUT_S;
+        assert!(end >= lim.min_alt_m - 0.01, "ends at {end} m");
+
+        // Well inside the envelope nothing is touched.
+        let sp = forwarded(0.0, 10.0, (5.0, 0.0, -1.0));
+        assert_eq!((sp.vx, sp.vz), (5.0, -1.0));
+    }
+
+    // ---- regression: the guard's own actions take the urgent lane -----------
+
+    #[test]
+    fn watchdog_actions_use_the_urgent_lane_and_forwarded_traffic_does_not() {
+        let mut r = Rig::flying();
+        // Forwarded companion traffic and the guard's housekeeping are
+        // ordinary frames.
+        let mut out = r.companion(
+            id::SET_POSITION_TARGET_LOCAL_NED,
+            &velocity_setpoint(1.0, 0.0, 0.0),
+        );
+        out.extend(r.companion(id::HEARTBEAT, &hb(0, false).encode()));
+        out.extend(r.companion(21, &[1, 1]));
+        out.extend(r.companion(id::COMMAND_LONG, &command_long(21, [0.0; 7])));
+        assert_eq!(to_fc(&out).len(), 4);
+        assert!(urgent(&out).is_empty());
+
+        // The trip, and every retry, goes out on the urgent lane only.
+        for (now, attempt) in [(600u64, 1u64), (1600, 2), (2600, 3)] {
+            r.now = now;
+            let out = r.tick();
+            let u = urgent(&out);
+            assert_eq!(u.len(), 2, "attempt {attempt}");
+            assert_eq!(
+                to_fc(&out).len(),
+                2,
+                "nothing else is sent to the autopilot"
+            );
+            assert_eq!(u[0].msgid, id::SET_POSITION_TARGET_LOCAL_NED);
+            let c = CommandLong::decode(&u[1].payload_padded());
+            assert_eq!((c.command, c.params[1]), (cmd::DO_SET_MODE, 5.0));
+            assert!(u.iter().all(|f| (f.sysid, f.compid) == (1, 194)));
+            assert_eq!(
+                r.events(Kind::WatchdogTrip).last().unwrap().detail["attempt"],
+                attempt
+            );
+        }
+    }
+
+    // ---- regression: denial storms cannot flood the audit ring --------------
+
+    #[test]
+    fn denied_command_storm_is_coalesced_but_every_command_is_answered() {
+        let mut cfg = guard_config();
+        cfg.coalesce_window_ms = 1000;
+        let mut r = Rig::new(cfg);
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        let before = r.sink.events().len();
+
+        // 3000 blocked commands in 1.5 s: PREFLIGHT_REBOOT_SHUTDOWN and
+        // DO_SET_SERVO alternating, plus a sweep over ids nobody knows.
+        let mut acks = 0;
+        for i in 0..3000u64 {
+            r.now = i / 2;
+            let command = match i % 3 {
+                0 => 246,
+                1 => 183,
+                _ => 50_000 + i as u16,
+            };
+            let out = r.companion(id::COMMAND_LONG, &command_long(command, [1.0; 7]));
+            assert!(to_fc(&out).is_empty());
+            let replies = to_companion(&out);
+            assert_eq!(replies.len(), 1);
+            let ack = CommandAck::decode(&replies[0].1.payload_padded());
+            assert_eq!((ack.command, ack.result), (command, mav_result::DENIED));
+            acks += 1;
+        }
+        assert_eq!(acks, 3000);
+        assert_eq!(r.guard.stats().denied, 3000);
+        let denied = r.events(Kind::Denied);
+        assert!(
+            denied.len() <= 6,
+            "3 keys over 2 windows, got {} records",
+            denied.len()
+        );
+
+        // A watchdog trip in the middle of the storm is still recorded at
+        // once, and the storm's tail is accounted for afterwards.
+        r.now = 2100;
+        r.tick();
+        assert_eq!(r.events(Kind::WatchdogTrip).len(), 1);
+        r.now = 4000;
+        r.tick();
+        r.guard.flush_audit(r.now);
+        let denied = r.events(Kind::Denied);
+        let accounted: u32 = denied.iter().map(|e| 1 + e.suppressed.unwrap_or(0)).sum();
+        assert_eq!(accounted, 3000, "every denial is counted in some record");
+        assert!(denied.len() <= 9, "got {} records", denied.len());
+        assert!(r.sink.events().len() - before < 20);
+        // Named commands keep their own records.
+        for command in [246u16, 183] {
+            let n: u32 = denied
+                .iter()
+                .filter(|e| e.command == Some(command))
+                .map(|e| 1 + e.suppressed.unwrap_or(0))
+                .sum();
+            assert_eq!(n, 1000, "command {command}");
+        }
+    }
+
+    #[test]
+    fn denied_param_set_storm_is_coalesced() {
+        let mut cfg = guard_config();
+        cfg.coalesce_window_ms = 1000;
+        let mut r = Rig::new(cfg);
+        // Different parameters refused back to back are each reported: a
+        // client must learn about every write that did not happen.
+        for (name, reported) in [
+            ("FS_THR_ENABLE", true),
+            ("FENCE_ENABLE", true),
+            ("FS_THR_ENABLE", false),
+        ] {
+            let out = r.companion(id::PARAM_SET, &param_set(name, 0.0));
+            assert!(to_fc(&out).is_empty());
+            let texts: Vec<String> = to_companion(&out)
+                .iter()
+                .map(|(_, f)| StatusText::decode(&f.payload_padded()).text)
+                .collect();
+            if reported {
+                assert_eq!(texts, vec![format!("mavguard: PARAM_SET {name} denied")]);
+            } else {
+                assert!(texts.is_empty(), "the repeat is folded into a count");
+            }
+        }
+        assert_eq!(r.events(Kind::Denied).len(), 2);
+
+        // A sweep: 1000 writes over 50 names inside one window.
+        let mut r = Rig::new({
+            let mut cfg = guard_config();
+            cfg.coalesce_window_ms = 1000;
+            cfg
+        });
+        let mut texts = 0;
+        for i in 0..1000u64 {
+            r.now = i;
+            let name = format!("FENCE_P{}", i % 50);
+            let out = r.companion(id::PARAM_SET, &param_set(&name, 0.0));
+            assert!(to_fc(&out).is_empty());
+            texts += to_companion(&out).len();
+        }
+        let denied = r.events(Kind::Denied);
+        assert_eq!(
+            denied.len(),
+            PARAM_KEYS_PER_WINDOW + 1,
+            "one record per name up to the budget, one for all the rest"
+        );
+        assert_eq!(denied[0].detail["param"], "FENCE_P0");
+        assert_eq!(texts, denied.len(), "one STATUSTEXT per recorded denial");
+        assert_eq!(r.guard.stats().denied, 1000);
+        r.guard.flush_audit(r.now);
+        let denied = r.events(Kind::Denied);
+        let accounted: u32 = denied.iter().map(|e| 1 + e.suppressed.unwrap_or(0)).sum();
+        assert_eq!(accounted, 1000);
+        // With coalescing off every denial is recorded and answered.
+        let mut r = Rig::new(guard_config());
+        for _ in 0..5 {
+            let out = r.companion(id::PARAM_SET, &param_set("FENCE_ENABLE", 0.0));
+            assert_eq!(to_companion(&out).len(), 1);
+        }
+        assert_eq!(r.events(Kind::Denied).len(), 5);
     }
 
     #[test]

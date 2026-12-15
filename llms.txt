@@ -23,7 +23,12 @@ GitHub Actions runs these checks on Ubuntu for pushes and pull requests to main:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo test
 
-The default suite runs unit tests and TCP/UDP loopback tests. The ignored
+It repeats clippy and the tests on Rust 1.85, and runs clippy plus a
+cross-linked build for aarch64-unknown-linux-gnu.
+
+The default suite runs unit tests, TCP/UDP loopback tests and proptest
+state-machine tests (tests/supervisor_props.rs) which check that no companion
+frame can reverse a pilot mode switch, a failsafe or a watchdog trip. The ignored
 live simulation test requires a local ArduCopter SITL binary and parameter file:
 
     MAVGUARD_SITL_BIN=/path/to/ardupilot/build/sitl/bin/arducopter \

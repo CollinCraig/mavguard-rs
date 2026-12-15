@@ -684,6 +684,9 @@ fn weight(record: &Value) -> u64 {
 
 #[tokio::test]
 #[ignore = "needs ArduCopter SITL: set MAVGUARD_SITL_BIN and MAVGUARD_SITL_PARM"]
+// `is_multiple_of` is not available on the oldest compiler this crate is
+// built with (Rust 1.85), and older clippy does not know the lint.
+#[allow(unknown_lints, clippy::manual_is_multiple_of)]
 async fn live_arducopter_sitl_end_to_end() {
     let sitl_bin = required_env("MAVGUARD_SITL_BIN");
     let sitl_parm = required_env("MAVGUARD_SITL_PARM");
@@ -1556,6 +1559,72 @@ async fn live_arducopter_sitl_end_to_end() {
         json!({"yield_latency_from_mode_request_ms": yield_from_cmd,
                "yield_latency_from_pilot_link_heartbeat_ms": yield_from_hb}),
     );
+
+    // A planner with an "ensure guided" loop: the companion repeats
+    // DO_SET_MODE(GUIDED) every 20 ms while it holds control, and the pilot
+    // takes over in the middle of it. ArduCopter obeys whichever mode command
+    // arrives last, so a single forwarded request would undo the switch
+    // before the next heartbeat showed it.
+    r.note("(c) companion repeats DO_SET_MODE(GUIDED) every 20 ms while the pilot switches to ALT_HOLD");
+    let spamming = Arc::new(AtomicBool::new(true));
+    {
+        let (tx, on) = (rig.comp.clone(), spamming.clone());
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            while on.load(Ordering::Relaxed) {
+                tick.tick().await;
+                tx.send(
+                    id::COMMAND_LONG,
+                    &command_long(DO_SET_MODE, [1.0, GUIDED as f32, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                );
+            }
+        });
+    }
+    pause(1000).await;
+    let guided_before_switch = rig.mode() == Some(GUIDED);
+    let switched = rig.pilot_mode(ALT_HOLD, Duration::from_secs(10)).await;
+    let spam_yield = match switched {
+        Some((cmd_at, _)) => {
+            rig.guard_text("yielded to pilot", cmd_at, Duration::from_secs(3))
+                .await
+        }
+        None => None,
+    };
+    pause(3000).await;
+    spamming.store(false, Ordering::Relaxed);
+    pause(300).await;
+    let modes_after: Vec<u32> = match switched {
+        Some((_, mode_at)) => rig
+            .vehicle
+            .lock()
+            .unwrap()
+            .mode_log
+            .iter()
+            .filter(|(at, _)| *at >= mode_at)
+            .map(|(_, m)| *m)
+            .collect(),
+        None => Vec::new(),
+    };
+    r.check(
+        "(c) pilot override: repeated DO_SET_MODE(GUIDED) cannot undo the pilot's mode switch",
+        guided_before_switch
+            && spam_yield.is_some()
+            && modes_after == vec![ALT_HOLD]
+            && rig.mode() == Some(ALT_HOLD),
+        format!(
+            "GUIDED before the switch {guided_before_switch}, yield notice {}, modes ArduCopter reported from the switch on {modes_after:?}, final mode {:?}",
+            spam_yield.is_some(),
+            rig.mode()
+        ),
+    );
+    // The pilot hands control back for the rest of the flight.
+    let t = Instant::now();
+    rig.pilot_mode(GUIDED, Duration::from_secs(10))
+        .await
+        .expect("GUIDED after the mode request burst");
+    rig.guard_text("control restored", t, Duration::from_secs(3))
+        .await;
+
     rig.stream(None);
     pause(1500).await;
 

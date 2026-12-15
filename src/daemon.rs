@@ -39,6 +39,7 @@ pub struct Daemon {
     parsers: HashMap<PeerId, Parser>,
     peer_link: HashMap<PeerId, LinkId>,
     fc_tx_dropped: u64,
+    fc_urgent_dropped: u64,
     companion_tx_dropped: u64,
     last_tick_ms: u64,
 }
@@ -85,6 +86,7 @@ impl Daemon {
             parsers: HashMap::new(),
             peer_link: HashMap::new(),
             fc_tx_dropped: 0,
+            fc_urgent_dropped: 0,
             companion_tx_dropped: 0,
             last_tick_ms: 0,
         })
@@ -151,6 +153,7 @@ impl Daemon {
                 "fc_unverified_frames": fc.unverified,
                 "fc_junk_bytes": fc.junk_bytes,
                 "fc_tx_dropped": self.fc_tx_dropped,
+                "fc_urgent_dropped": self.fc_urgent_dropped,
                 "companion_tx_dropped": self.companion_tx_dropped,
             }),
         );
@@ -232,6 +235,24 @@ impl Daemon {
     fn dispatch(&mut self, out: &mut Vec<Output>) {
         for o in out.drain(..) {
             match o {
+                Output::ToFcUrgent(bytes) => {
+                    let msg = Outbound {
+                        peer: None,
+                        bytes: Arc::from(bytes),
+                    };
+                    // The urgent lane only ever carries the guard's own
+                    // safety actions, a handful of frames per second at most.
+                    // It can fill only when the link itself has stopped
+                    // accepting data, and the supervisor repeats the fallback
+                    // until the autopilot confirms it.
+                    if self.fc.urgent.try_send(msg).is_err() {
+                        self.fc_urgent_dropped += 1;
+                        crate::log::error(&format!(
+                            "flight controller urgent queue full, {} safety frames dropped so far",
+                            self.fc_urgent_dropped
+                        ));
+                    }
+                }
                 Output::ToFc(bytes) => {
                     let msg = Outbound {
                         peer: None,

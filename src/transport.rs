@@ -217,11 +217,51 @@ pub struct Outbound {
 /// Sender half used by links to report events to the daemon.
 pub type EventTx = mpsc::Sender<(LinkId, LinkEvent)>;
 
+/// Capacity of the urgent outbound lane of every link.
+pub const URGENT_QUEUE: usize = 64;
+
+/// Receiving side of a link's two outbound lanes.
+///
+/// The urgent lane is always emptied before the normal lane is looked at, so
+/// frames queued there overtake everything already waiting in the normal
+/// lane and are never dropped because the normal lane is full.
+#[derive(Debug)]
+struct OutQueue {
+    urgent: mpsc::Receiver<Outbound>,
+    normal: mpsc::Receiver<Outbound>,
+}
+
+impl OutQueue {
+    /// Next outbound item, urgent lane first. `None` once the daemon has
+    /// dropped the link handle and both lanes are empty.
+    async fn recv(&mut self) -> Option<Outbound> {
+        tokio::select! {
+            biased;
+            Some(m) = self.urgent.recv() => Some(m),
+            m = self.normal.recv() => match m {
+                Some(m) => Some(m),
+                // Both senders live in the same handle. Deliver whatever is
+                // still waiting in the urgent lane before reporting the end.
+                None => self.urgent.recv().await,
+            },
+        }
+    }
+
+    /// Throw away everything queued in both lanes.
+    fn discard(&mut self) {
+        while self.urgent.try_recv().is_ok() {}
+        while self.normal.try_recv().is_ok() {}
+    }
+}
+
 /// Handle to a running link.
 #[derive(Debug)]
 pub struct LinkHandle {
     /// Queue of outbound data.
     pub out: mpsc::Sender<Outbound>,
+    /// Small separate queue that the link's writer drains before `out`.
+    /// Reserved for frames the guard itself originates as a safety action.
+    pub urgent: mpsc::Sender<Outbound>,
     /// Local socket address for endpoints that bind one.
     pub local_addr: Option<SocketAddr>,
     /// Endpoint this link was opened from.
@@ -239,7 +279,9 @@ pub async fn spawn_link(
     events: EventTx,
     out_queue: usize,
 ) -> io::Result<LinkHandle> {
-    let (out_tx, out_rx) = mpsc::channel::<Outbound>(out_queue.max(1));
+    let (out_tx, normal) = mpsc::channel::<Outbound>(out_queue.max(1));
+    let (urgent_tx, urgent) = mpsc::channel::<Outbound>(URGENT_QUEUE);
+    let out_rx = OutQueue { urgent, normal };
     let mut local_addr = None;
     match endpoint {
         Endpoint::Serial { path, baud } => {
@@ -277,6 +319,7 @@ pub async fn spawn_link(
     }
     Ok(LinkHandle {
         out: out_tx,
+        urgent: urgent_tx,
         local_addr,
         endpoint: endpoint.clone(),
     })
@@ -284,7 +327,7 @@ pub async fn spawn_link(
 
 /// Wait for `delay` while throwing away anything queued for a dead link.
 /// Returns false when the daemon has dropped the outbound queue.
-async fn drain_for(out_rx: &mut mpsc::Receiver<Outbound>, delay: Duration) -> bool {
+async fn drain_for(out_rx: &mut OutQueue, delay: Duration) -> bool {
     let deadline = Instant::now() + delay;
     loop {
         tokio::select! {
@@ -305,7 +348,7 @@ async fn pump_stream<S>(
     peer: PeerId,
     link: LinkId,
     events: &EventTx,
-    out_rx: &mut mpsc::Receiver<Outbound>,
+    out_rx: &mut OutQueue,
 ) -> Option<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -336,12 +379,7 @@ where
     }
 }
 
-async fn tcp_client_task(
-    addr: String,
-    link: LinkId,
-    events: EventTx,
-    mut out_rx: mpsc::Receiver<Outbound>,
-) {
+async fn tcp_client_task(addr: String, link: LinkId, events: EventTx, mut out_rx: OutQueue) {
     let mut backoff = RECONNECT_MIN;
     loop {
         match TcpStream::connect(addr.as_str()).await {
@@ -350,7 +388,7 @@ async fn tcp_client_task(
                 let _ = stream.set_nodelay(true);
                 let peer = next_peer();
                 // Anything queued before the connection existed is stale.
-                while out_rx.try_recv().is_ok() {}
+                out_rx.discard();
                 let up = LinkEvent::Up {
                     peer,
                     desc: format!("tcp://{addr}"),
@@ -380,13 +418,7 @@ async fn tcp_client_task(
     }
 }
 
-async fn serial_task(
-    path: String,
-    baud: u32,
-    link: LinkId,
-    events: EventTx,
-    mut out_rx: mpsc::Receiver<Outbound>,
-) {
+async fn serial_task(path: String, baud: u32, link: LinkId, events: EventTx, mut out_rx: OutQueue) {
     use tokio_serial::SerialPortBuilderExt;
     let mut backoff = RECONNECT_MIN;
     let mut reported: Option<String> = None;
@@ -402,7 +434,7 @@ async fn serial_task(
                 backoff = RECONNECT_MIN;
                 reported = None;
                 let peer = next_peer();
-                while out_rx.try_recv().is_ok() {}
+                out_rx.discard();
                 let up = LinkEvent::Up {
                     peer,
                     desc: format!("serial://{path}:{baud}"),
@@ -475,7 +507,7 @@ async fn tcp_listen_task(
     listener: TcpListener,
     link: LinkId,
     events: EventTx,
-    mut out_rx: mpsc::Receiver<Outbound>,
+    mut out_rx: OutQueue,
 ) {
     let mut clients: HashMap<PeerId, mpsc::Sender<Arc<[u8]>>> = HashMap::new();
     loop {
@@ -530,7 +562,7 @@ async fn udp_task(
     fixed: Option<SocketAddr>,
     link: LinkId,
     events: EventTx,
-    mut out_rx: mpsc::Receiver<Outbound>,
+    mut out_rx: OutQueue,
 ) {
     struct Peer {
         id: PeerId,
@@ -638,6 +670,94 @@ async fn udp_task(
 mod tests {
     use super::*;
     use tokio::time::timeout;
+
+    const FC_TEST_LINK: LinkId = 0;
+
+    fn outbound(bytes: &[u8]) -> Outbound {
+        Outbound {
+            peer: None,
+            bytes: Arc::from(bytes),
+        }
+    }
+
+    #[tokio::test]
+    async fn urgent_lane_overtakes_a_full_normal_lane() {
+        let (normal_tx, normal) = mpsc::channel::<Outbound>(8);
+        let (urgent_tx, urgent) = mpsc::channel::<Outbound>(URGENT_QUEUE);
+        let mut queue = OutQueue { urgent, normal };
+        // Forwarded traffic has filled the normal lane completely.
+        for i in 0..8u8 {
+            normal_tx.try_send(outbound(&[b'n', i])).unwrap();
+        }
+        assert!(
+            normal_tx.try_send(outbound(b"n?")).is_err(),
+            "the normal lane is full and drops"
+        );
+        // The guard's own frames still get in, and go out first.
+        urgent_tx.try_send(outbound(b"U1")).unwrap();
+        urgent_tx.try_send(outbound(b"U2")).unwrap();
+
+        let (near, mut far) = tokio::io::duplex(64);
+        let (etx, _erx) = mpsc::channel(16);
+        let pump =
+            tokio::spawn(async move { pump_stream(near, 1, FC_TEST_LINK, &etx, &mut queue).await });
+        let mut got = [0u8; 20];
+        timeout(Duration::from_secs(5), far.read_exact(&mut got))
+            .await
+            .expect("bytes arrive")
+            .unwrap();
+        assert_eq!(&got[..4], b"U1U2");
+        assert_eq!(
+            &got[4..],
+            &[b'n', 0, b'n', 1, b'n', 2, b'n', 3, b'n', 4, b'n', 5, b'n', 6, b'n', 7]
+        );
+
+        // An urgent frame queued behind a later backlog overtakes it too.
+        for i in 0..8u8 {
+            normal_tx.try_send(outbound(&[b'm', i])).unwrap();
+        }
+        urgent_tx.try_send(outbound(b"U3")).unwrap();
+        let mut got = [0u8; 18];
+        timeout(Duration::from_secs(5), far.read_exact(&mut got))
+            .await
+            .expect("bytes arrive")
+            .unwrap();
+        let at = got.windows(2).position(|w| w == b"U3").expect("U3 sent");
+        assert!(
+            at <= 2,
+            "at most one frame already being written may precede it, found at byte {at}"
+        );
+
+        // Dropping the handle ends the pump after the lanes are empty.
+        drop((normal_tx, urgent_tx));
+        let end = timeout(Duration::from_secs(5), pump)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(end, None);
+    }
+
+    #[tokio::test]
+    async fn out_queue_delivers_pending_urgent_frames_before_closing() {
+        let (normal_tx, normal) = mpsc::channel::<Outbound>(4);
+        let (urgent_tx, urgent) = mpsc::channel::<Outbound>(4);
+        let mut queue = OutQueue { urgent, normal };
+        normal_tx.try_send(outbound(b"n")).unwrap();
+        urgent_tx.try_send(outbound(b"u")).unwrap();
+        drop((normal_tx, urgent_tx));
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"u");
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"n");
+        assert!(queue.recv().await.is_none());
+
+        let (normal_tx, normal) = mpsc::channel::<Outbound>(4);
+        let (urgent_tx, urgent) = mpsc::channel::<Outbound>(4);
+        let mut queue = OutQueue { urgent, normal };
+        normal_tx.try_send(outbound(b"n")).unwrap();
+        urgent_tx.try_send(outbound(b"u")).unwrap();
+        queue.discard();
+        drop((normal_tx, urgent_tx));
+        assert!(queue.recv().await.is_none());
+    }
 
     const T: Duration = Duration::from_secs(5);
 

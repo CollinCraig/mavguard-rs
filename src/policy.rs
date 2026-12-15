@@ -194,6 +194,10 @@ pub const NEVER_PASSTHROUGH: &[(u32, &str)] = &[
     (23, "PARAM_SET"),
     (39, "MISSION_ITEM"),
     (48, "SET_GPS_GLOBAL_ORIGIN"),
+    // Legacy stream control: it can stop the position and heartbeat streams
+    // the supervisor depends on, bypassing the protected-stream check that
+    // guards SET_MESSAGE_INTERVAL.
+    (66, "REQUEST_DATA_STREAM"),
     (69, "MANUAL_CONTROL"),
     (70, "RC_CHANNELS_OVERRIDE"),
     (73, "MISSION_ITEM_INT"),
@@ -227,7 +231,6 @@ pub const DEFAULT_PASSTHROUGH: &[u32] = &[
     43,  // MISSION_REQUEST_LIST
     47,  // MISSION_ACK
     51,  // MISSION_REQUEST_INT
-    66,  // REQUEST_DATA_STREAM
     111, // TIMESYNC
 ];
 
@@ -1387,7 +1390,7 @@ pub(crate) mod tests {
             },
             commands: CommandRules {
                 allow: vec![22, 21, 20, 176, 115, 512, 511],
-                allowed_modes: vec![4, 5, 6, 9, 17],
+                allowed_modes: vec![5, 6, 9, 17],
                 allow_param_set: false,
                 param_allowlist: vec![],
                 passthrough_msg_ids: DEFAULT_PASSTHROUGH.to_vec(),
@@ -2344,17 +2347,19 @@ pub(crate) mod tests {
             p[1] = custom;
             e.evaluate_command(&req(176, p), 0)
         };
-        for ok in [4.0, 5.0, 6.0, 9.0, 17.0] {
+        for ok in [5.0, 6.0, 9.0, 17.0] {
             assert_eq!(mode(1.0, ok), CommandVerdict::Allow);
         }
-        // STABILIZE, ACRO, ALT_HOLD, AUTO, FLIP, GUIDED_NOGPS.
-        for bad in [0.0, 1.0, 2.0, 3.0, 14.0, 20.0, 4.5, -1.0, f32::NAN] {
+        // STABILIZE, ACRO, ALT_HOLD, AUTO, GUIDED, FLIP, GUIDED_NOGPS. GUIDED
+        // is refused like any pilot mode: a companion that could request it
+        // could undo a pilot mode switch or a failsafe.
+        for bad in [0.0, 1.0, 2.0, 3.0, 4.0, 14.0, 20.0, 4.5, -1.0, f32::NAN] {
             assert_eq!(cmd_denied(mode(1.0, bad)), "mode_not_allowed", "mode {bad}");
         }
         // base_mode other than exactly "custom mode enabled" can arm or flip
         // the safety switch on ArduPilot.
         for base in [0.0, 81.0, 129.0, 209.0] {
-            assert_eq!(cmd_denied(mode(base, 4.0)), "base_mode_must_be_custom");
+            assert_eq!(cmd_denied(mode(base, 5.0)), "base_mode_must_be_custom");
         }
     }
 
