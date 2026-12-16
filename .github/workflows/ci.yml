@@ -30,6 +30,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked
+      # Builds the crate from the exact files crates.io would receive.
+      - run: cargo package --locked
 
   # The oldest compiler the crate is built with: Rust 1.85 on the Raspberry
   # Pi 5 (Debian 13). Catches code and dependencies that need a newer one.

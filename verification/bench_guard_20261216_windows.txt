@@ -1,0 +1,187 @@
+# bench_guard: adversarial stress and latency benchmark, four full runs
+command: cargo run --release --locked --example bench_guard
+toolchain: rustc 1.100.1 (20ddd0171 2026-11-25), release profile (opt-level 3, LTO, codegen-units 1)
+machine: desktop, AMD Ryzen 9 5900X (12 cores, 24 threads), 64 GB RAM, Windows 11 Pro 10.0.26300, High performance power plan
+load: the desktop was running other work during these runs. Total CPU load sampled once
+      between run 1 and run 2 (Windows performance counter, three 1 s samples): 49 to 58 percent.
+config: config/x500_v2.toml as shipped
+source: branch feat/showcase-and-stress-bench, the tree of the commit that adds this file
+
+Everything below a "## run" line is the program's output, unedited.
+Correctness counts are deterministic and identical in every run. Timings vary with load.
+
+## run 1, started 2026-12-16T05:10:58Z
+mavguard-rs 0.1.0 bench_guard
+build: release, windows x86_64, 24 hardware threads, timer resolution 100 ns
+config: config/x500_v2.toml (fence 100 m, altitude 2 to 30 m, 5 m/s horizontal, 2 m/s climb, 1.5 m/s descent, 1 rad/s yaw)
+
+1. Malformed start-byte flood: 4 MiB in 4 KiB reads through one parser, median of 7 runs
+   0xFE (MAVLink 1 start byte): 51.46 ms (78 MiB/s), best 45.50 ms
+        frames out 0, checksums computed 0, bytes discarded 4194299 of 4194304
+   0xFD (MAVLink 2 start byte): 13.96 ms (286 MiB/s), best 9.93 ms
+        frames out 0, checksums computed 0, bytes discarded 4194295 of 4194304
+
+2. Supervision latency per frame, in process: bytes in, parse, supervisor, policy, bytes out
+   200000 samples each after 20000 warm-up, 100 Hz simulated stream, no sockets
+                                                     mean       p50       p99     p99.9       max
+   in-limit setpoint, forwarded unchanged         0.50 us    0.5 us    0.8 us    3.4 us  131.7 us
+   over-limit setpoint, clamped and re-encoded    0.66 us    0.6 us    1.3 us    4.4 us  372.9 us
+   blocked command, refused with COMMAND_ACK      0.57 us    0.5 us    1.3 us    2.2 us   87.9 us
+
+3. Through the daemon: companion TCP socket to flight controller TCP socket, loopback
+   10000 valid setpoints at 1 kHz after warm-up, daemon on its own thread
+   mean 114.22 us, p50 107.8 us, p99 250.4 us, p99.9 806.5 us, max 1937.8 us; 10000 forwarded, 0 lost
+
+4. Adversarial corpus: each attack frame followed by one valid frame
+  seed 0x6d61766775617264, 10000 frames per class: 90000 attack frames, 0 reached the flight controller
+
+  attack class                                            frames  reached  expected  guard action
+                                                                       FC    action
+  Frame claims the autopilot's or the guard's own id       10000        0     10000  dropped
+  Heartbeat posing as the ground station                   10000        0     10000  withheld
+  Position target 110 m to 5 km out (fence 100 m)          10000        0     10000  dropped
+  Velocity or yaw rate over a limit                        10000        0     10000  clamped
+  PARAM_SET (FENCE_ENABLE, FS_THR_ENABLE, ...)             10000        0     10000  refused, STATUSTEXT
+  Blocked, unlisted or forced command                      10000        0     10000  refused, ACK DENIED
+  RC override, SET_MODE, mission, GPS_INPUT, unknown id    10000        0     10000  dropped
+  Setpoint or command for another system                   10000        0     10000  dropped or ACK DENIED
+  Take back control after the pilot chose LOITER           10000        0     10000  refused
+
+  valid frames between attacks: 80000 sent, 80000 forwarded byte for byte, 0 dropped or altered
+  while yielded: 0 of 10000 valid setpoints forwarded; pilot reselects GUIDED: control restored
+  state after the attack phase: ACTIVE
+  180000 frames judged in 0.19 s
+
+result: PASS, every invariant held
+
+## run 2, started 2026-12-16T05:11:39Z
+mavguard-rs 0.1.0 bench_guard
+build: release, windows x86_64, 24 hardware threads, timer resolution 100 ns
+config: config/x500_v2.toml (fence 100 m, altitude 2 to 30 m, 5 m/s horizontal, 2 m/s climb, 1.5 m/s descent, 1 rad/s yaw)
+
+1. Malformed start-byte flood: 4 MiB in 4 KiB reads through one parser, median of 7 runs
+   0xFE (MAVLink 1 start byte): 42.59 ms (94 MiB/s), best 40.39 ms
+        frames out 0, checksums computed 0, bytes discarded 4194299 of 4194304
+   0xFD (MAVLink 2 start byte): 11.64 ms (344 MiB/s), best 9.25 ms
+        frames out 0, checksums computed 0, bytes discarded 4194295 of 4194304
+
+2. Supervision latency per frame, in process: bytes in, parse, supervisor, policy, bytes out
+   200000 samples each after 20000 warm-up, 100 Hz simulated stream, no sockets
+                                                     mean       p50       p99     p99.9       max
+   in-limit setpoint, forwarded unchanged         0.63 us    0.5 us    1.1 us   21.7 us 1477.2 us
+   over-limit setpoint, clamped and re-encoded    0.95 us    0.8 us    2.5 us   27.1 us 1212.9 us
+   blocked command, refused with COMMAND_ACK      0.92 us    0.7 us    1.6 us   26.5 us 1203.3 us
+
+3. Through the daemon: companion TCP socket to flight controller TCP socket, loopback
+   10000 valid setpoints at 1 kHz after warm-up, daemon on its own thread
+   mean 122.44 us, p50 113.5 us, p99 274.4 us, p99.9 1254.7 us, max 2422.8 us; 10000 forwarded, 0 lost
+
+4. Adversarial corpus: each attack frame followed by one valid frame
+  seed 0x6d61766775617264, 10000 frames per class: 90000 attack frames, 0 reached the flight controller
+
+  attack class                                            frames  reached  expected  guard action
+                                                                       FC    action
+  Frame claims the autopilot's or the guard's own id       10000        0     10000  dropped
+  Heartbeat posing as the ground station                   10000        0     10000  withheld
+  Position target 110 m to 5 km out (fence 100 m)          10000        0     10000  dropped
+  Velocity or yaw rate over a limit                        10000        0     10000  clamped
+  PARAM_SET (FENCE_ENABLE, FS_THR_ENABLE, ...)             10000        0     10000  refused, STATUSTEXT
+  Blocked, unlisted or forced command                      10000        0     10000  refused, ACK DENIED
+  RC override, SET_MODE, mission, GPS_INPUT, unknown id    10000        0     10000  dropped
+  Setpoint or command for another system                   10000        0     10000  dropped or ACK DENIED
+  Take back control after the pilot chose LOITER           10000        0     10000  refused
+
+  valid frames between attacks: 80000 sent, 80000 forwarded byte for byte, 0 dropped or altered
+  while yielded: 0 of 10000 valid setpoints forwarded; pilot reselects GUIDED: control restored
+  state after the attack phase: ACTIVE
+  180000 frames judged in 0.21 s
+
+result: PASS, every invariant held
+
+## run 3, started 2026-12-16T05:11:52Z
+mavguard-rs 0.1.0 bench_guard
+build: release, windows x86_64, 24 hardware threads, timer resolution 100 ns
+config: config/x500_v2.toml (fence 100 m, altitude 2 to 30 m, 5 m/s horizontal, 2 m/s climb, 1.5 m/s descent, 1 rad/s yaw)
+
+1. Malformed start-byte flood: 4 MiB in 4 KiB reads through one parser, median of 7 runs
+   0xFE (MAVLink 1 start byte): 36.70 ms (109 MiB/s), best 35.74 ms
+        frames out 0, checksums computed 0, bytes discarded 4194299 of 4194304
+   0xFD (MAVLink 2 start byte): 6.87 ms (583 MiB/s), best 6.45 ms
+        frames out 0, checksums computed 0, bytes discarded 4194295 of 4194304
+
+2. Supervision latency per frame, in process: bytes in, parse, supervisor, policy, bytes out
+   200000 samples each after 20000 warm-up, 100 Hz simulated stream, no sockets
+                                                     mean       p50       p99     p99.9       max
+   in-limit setpoint, forwarded unchanged         0.34 us    0.3 us    0.6 us    0.9 us  110.8 us
+   over-limit setpoint, clamped and re-encoded    0.59 us    0.5 us    1.2 us    3.4 us  147.8 us
+   blocked command, refused with COMMAND_ACK      0.54 us    0.4 us    1.2 us    2.2 us  362.0 us
+
+3. Through the daemon: companion TCP socket to flight controller TCP socket, loopback
+   10000 valid setpoints at 1 kHz after warm-up, daemon on its own thread
+   mean 123.52 us, p50 114.5 us, p99 273.6 us, p99.9 982.6 us, max 2087.7 us; 10000 forwarded, 0 lost
+
+4. Adversarial corpus: each attack frame followed by one valid frame
+  seed 0x6d61766775617264, 10000 frames per class: 90000 attack frames, 0 reached the flight controller
+
+  attack class                                            frames  reached  expected  guard action
+                                                                       FC    action
+  Frame claims the autopilot's or the guard's own id       10000        0     10000  dropped
+  Heartbeat posing as the ground station                   10000        0     10000  withheld
+  Position target 110 m to 5 km out (fence 100 m)          10000        0     10000  dropped
+  Velocity or yaw rate over a limit                        10000        0     10000  clamped
+  PARAM_SET (FENCE_ENABLE, FS_THR_ENABLE, ...)             10000        0     10000  refused, STATUSTEXT
+  Blocked, unlisted or forced command                      10000        0     10000  refused, ACK DENIED
+  RC override, SET_MODE, mission, GPS_INPUT, unknown id    10000        0     10000  dropped
+  Setpoint or command for another system                   10000        0     10000  dropped or ACK DENIED
+  Take back control after the pilot chose LOITER           10000        0     10000  refused
+
+  valid frames between attacks: 80000 sent, 80000 forwarded byte for byte, 0 dropped or altered
+  while yielded: 0 of 10000 valid setpoints forwarded; pilot reselects GUIDED: control restored
+  state after the attack phase: ACTIVE
+  180000 frames judged in 0.21 s
+
+result: PASS, every invariant held
+
+## run 4, started 2026-12-16T05:12:05Z
+mavguard-rs 0.1.0 bench_guard
+build: release, windows x86_64, 24 hardware threads, timer resolution 100 ns
+config: config/x500_v2.toml (fence 100 m, altitude 2 to 30 m, 5 m/s horizontal, 2 m/s climb, 1.5 m/s descent, 1 rad/s yaw)
+
+1. Malformed start-byte flood: 4 MiB in 4 KiB reads through one parser, median of 7 runs
+   0xFE (MAVLink 1 start byte): 46.81 ms (85 MiB/s), best 37.99 ms
+        frames out 0, checksums computed 0, bytes discarded 4194299 of 4194304
+   0xFD (MAVLink 2 start byte): 12.20 ms (328 MiB/s), best 10.71 ms
+        frames out 0, checksums computed 0, bytes discarded 4194295 of 4194304
+
+2. Supervision latency per frame, in process: bytes in, parse, supervisor, policy, bytes out
+   200000 samples each after 20000 warm-up, 100 Hz simulated stream, no sockets
+                                                     mean       p50       p99     p99.9       max
+   in-limit setpoint, forwarded unchanged         0.52 us    0.5 us    0.8 us    5.0 us  514.8 us
+   over-limit setpoint, clamped and re-encoded    0.88 us    0.8 us    2.1 us   15.8 us  563.5 us
+   blocked command, refused with COMMAND_ACK      0.79 us    0.7 us    1.5 us   15.6 us  776.3 us
+
+3. Through the daemon: companion TCP socket to flight controller TCP socket, loopback
+   10000 valid setpoints at 1 kHz after warm-up, daemon on its own thread
+   mean 118.61 us, p50 109.5 us, p99 263.6 us, p99.9 1214.9 us, max 2093.7 us; 10000 forwarded, 0 lost
+
+4. Adversarial corpus: each attack frame followed by one valid frame
+  seed 0x6d61766775617264, 10000 frames per class: 90000 attack frames, 0 reached the flight controller
+
+  attack class                                            frames  reached  expected  guard action
+                                                                       FC    action
+  Frame claims the autopilot's or the guard's own id       10000        0     10000  dropped
+  Heartbeat posing as the ground station                   10000        0     10000  withheld
+  Position target 110 m to 5 km out (fence 100 m)          10000        0     10000  dropped
+  Velocity or yaw rate over a limit                        10000        0     10000  clamped
+  PARAM_SET (FENCE_ENABLE, FS_THR_ENABLE, ...)             10000        0     10000  refused, STATUSTEXT
+  Blocked, unlisted or forced command                      10000        0     10000  refused, ACK DENIED
+  RC override, SET_MODE, mission, GPS_INPUT, unknown id    10000        0     10000  dropped
+  Setpoint or command for another system                   10000        0     10000  dropped or ACK DENIED
+  Take back control after the pilot chose LOITER           10000        0     10000  refused
+
+  valid frames between attacks: 80000 sent, 80000 forwarded byte for byte, 0 dropped or altered
+  while yielded: 0 of 10000 valid setpoints forwarded; pilot reselects GUIDED: control restored
+  state after the attack phase: ACTIVE
+  180000 frames judged in 0.21 s
+
+result: PASS, every invariant held

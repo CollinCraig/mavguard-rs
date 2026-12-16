@@ -9,15 +9,84 @@ is parsed, checked against a fixed policy, and then forwarded, rewritten to
 fit the limits, or dropped. Telemetry from the autopilot passes back
 unmodified.
 
-The supervisor limits the commands experimental autonomy code can send,
-blocks changes to protected autopilot settings, and yields control when the
-pilot switches out of GUIDED mode.
+It stops a companion (autonomy code, agent tools, a field console) from:
+
+- commanding a target outside the altitude window or the geofence cylinder,
+  or a speed, climb, descent or yaw rate over its limit (clamped or dropped)
+- sending dangerous commands: fence disable, servo and relay output, reboot,
+  flight termination, motor test, forced arming
+- writing parameters, uploading missions, overriding RC, or sending any
+  message the guard does not inspect or explicitly allow
+- taking control back after the pilot switches out of GUIDED
+- posing as the autopilot or the guard, or sending heartbeats as the ground
+  station (which could keep the autopilot's GCS failsafe quiet)
+
+If the companion goes silent while the vehicle is armed in GUIDED, the guard
+sends a zero-velocity setpoint and commands the fallback mode (LOITER by
+default).
 
 Target platform: Raspberry Pi 5 (64-bit) wired to a Pixhawk 6C running
 ArduCopter, TELEM2 at 921600 baud. Verified in ArduCopter software-in-the-loop
 (SITL) and on a physical Holybro Pixhawk 6C running official ArduCopter 4.7.3
 over `serial://` (USB-only bench verification, props off). Pi 5 TELEM2 wiring
 and flight tests are pending.
+
+## Measured locally
+
+```
+cargo run --release --example bench_guard
+```
+
+This builds the benchmark in `examples/bench_guard/` and runs it on your
+machine. It needs no hardware, simulator or extra dependency, loads the
+shipped `config/x500_v2.toml`, and exits with status 1 if any check fails.
+Add `-- --quick` for a run of a few seconds.
+
+The numbers below are from four full runs on 2026-12-16, on a desktop (AMD
+Ryzen 9 5900X, Windows 11, Rust 1.100.1) that was also running other work.
+Each range is the lowest and highest of the four runs. Transcript:
+`verification/bench_guard_20261216_windows.txt`.
+
+| Measurement | Result |
+| --- | --- |
+| 4 MiB of `0xFE` (MAVLink 1 start byte) through the parser | 36.7 to 51.5 ms (78 to 109 MiB/s), 0 frames, 0 checksums computed |
+| 4 MiB of `0xFD` (MAVLink 2 start byte) through the parser | 6.9 to 14.0 ms (286 to 583 MiB/s), 0 frames, 0 checksums computed |
+| In-limit setpoint, forwarded unchanged | p50 0.3 to 0.5 µs, p99 0.6 to 1.1 µs |
+| Over-limit setpoint, clamped and re-encoded | p50 0.5 to 0.8 µs, p99 1.2 to 2.5 µs |
+| Blocked command, refused with `COMMAND_ACK` | p50 0.4 to 0.7 µs, p99 1.2 to 1.6 µs |
+| Valid setpoint through the daemon, companion socket to flight controller socket over loopback TCP | p50 107.8 to 114.5 µs, p99 250.4 to 274.4 µs, 0 of 40,000 lost |
+
+The three in-process rows time one frame from raw bytes to output bytes
+(parser, supervisor, policy, re-encoding), 200,000 frames per run. They
+exclude sockets and the audit writer thread. The loopback row runs the real
+daemon on its own thread. Nearly all of its time is the operating system's
+TCP stack and thread wakeups; the guard's own work is the sub-microsecond
+figure above.
+
+Adversarial corpus: the guard holds a vehicle armed in GUIDED at 10 m, and
+every attack frame is followed by one valid frame. The counts were the same
+in all four runs:
+
+| Attack, 10,000 frames each | Reached the autopilot | Guard action |
+| --- | --- | --- |
+| Frame claims the autopilot's or the guard's own id | 0 | dropped |
+| Heartbeat posing as the ground station | 0 | withheld |
+| Position target 110 m to 5 km out, fence at 100 m | 0 | dropped |
+| Velocity or yaw rate over a limit | 0 over the limit | clamped |
+| `PARAM_SET` to `FENCE_ENABLE`, `FS_THR_ENABLE` and other names | 0 | refused with `STATUSTEXT` |
+| Blocked, unlisted or forced command | 0 | refused with `COMMAND_ACK` DENIED |
+| RC override, `SET_MODE`, mission upload, `GPS_INPUT`, unknown ids | 0 | dropped |
+| Setpoint or command for another system or component | 0 | dropped, or `COMMAND_ACK` DENIED |
+| Take control back after the pilot chose LOITER | 0 | refused |
+
+All 80,000 valid frames between the attacks reached the flight controller
+byte for byte, and every refusal carried its expected audit reason. While the
+guard was yielded to the pilot, 0 of 10,000 valid setpoints got through, and
+control came back when the pilot selected GUIDED. `cargo test` runs the same
+corpus (`tests/adversarial_corpus.rs`), plus a negative control that weakens
+the guard and checks that the harness reports the breaches. All of this is
+software on one desktop, not flight data. Method and limits are in
+"Benchmark and adversarial corpus" under "Verification".
 
 ## Architecture
 
@@ -314,7 +383,16 @@ Read this before trusting the envelope.
 
 ## Build and run
 
-A recent stable Rust toolchain (developed and tested with 1.100.1).
+Rust 1.85 or newer (`rust-version` in `Cargo.toml`, and the compiler on the
+Raspberry Pi 5). Developed with 1.100.1.
+
+To install the `mavguard` binary straight from the repository:
+
+```
+cargo install --locked --git https://github.com/CollinCraig/mavguard-rs
+```
+
+To build from a checkout:
 
 ```
 cargo build --release
@@ -626,6 +704,55 @@ the loader refuses, with GUIDED allowed, and checks that the harness reports
 invariant 1 on the two-step history that exposes it, so the properties are
 known to be able to fail.
 
+### Benchmark and adversarial corpus
+
+`examples/bench_guard/` holds the benchmark from "Measured locally".
+`corpus.rs` generates every frame from a fixed seed and feeds it as raw bytes
+through a MAVLink parser and the routing core on a simulated clock, so a seed
+and a count always give the same frames, decisions and counts. Options:
+`--quick` (1,000 frames per class), `--per-class N`, `--seed N` (default
+`0x6d61766775617264`).
+
+For each attack frame the corpus checks that:
+
+- nothing reaches the flight controller, and exactly one `DENIED` audit
+  record carries the expected reason code (`spoofed_vehicle_identity`,
+  `spoofed_guard_identity`, `geofence_radius`, `param_set_disabled`,
+  `dangerous_command_blocked`, `forced_arm_disarm`, `mode_not_allowed`,
+  `command_not_allowlisted`, `message_not_allowed`, `unknown_message_id`,
+  `wrong_target`, `yielded_to_pilot`)
+- a refused command gets exactly one `COMMAND_ACK` with `MAV_RESULT_DENIED`,
+  sent only to the requester
+- a clamped setpoint or `CONDITION_YAW` reaches the flight controller exactly
+  once, re-encoded, with horizontal speed, climb, descent and yaw rate inside
+  the limits
+- a heartbeat posing as the ground station is not forwarded
+
+Each valid frame (in-limit velocity and position setpoints, heartbeats,
+`PARAM_REQUEST_READ`, `REQUEST_MESSAGE`, `CONDITION_YAW`,
+`SET_MESSAGE_INTERVAL`) must reach the flight controller as the exact bytes
+sent.
+
+Limits of the measurement:
+
+- Single timings are no finer than the system clock: 100 ns on Windows, so
+  in-process readings are rounded to 0.1 µs. The means in the transcript
+  resolve further.
+- In process, audit records are built and then discarded. In the daemon a
+  separate thread writes them.
+- The loopback run sends one setpoint per millisecond, well under the
+  per-peer byte budget, and waits for each one before sending the next. It
+  measures latency, not throughput.
+- The corpus checks the routing core. Transport-level attacks (a spoofed UDP
+  autopilot, a byte flood from a second connection) are covered by
+  `tests/security_regressions.rs` over real sockets.
+
+As of 2026-12-16, `cargo test --locked` passes 255 tests, 0 failed, on Windows
+11 x86-64 with Rust 1.100.1 and again with Rust 1.85.0: 224 unit tests, 10
+loopback, 11 security regression, 3 adversarial corpus and 7 property tests.
+`cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`,
+`scripts/check_repo.sh` and `cargo publish --dry-run` (no upload) pass.
+
 ### Live ArduCopter SITL flight
 
 `tests/sitl_live.rs` starts a real ArduCopter SITL binary and the real
@@ -794,6 +921,7 @@ physical Holybro Pixhawk 6C (`3162:0053`, `ArduCopter 4.7.3-official d9c5097c`):
 tools/gen_crc_extra.py     regenerate src/crc_extra.rs from pymavlink
 scripts/check_repo.sh      pre-commit gate: no em dashes, machine paths,
                            private addresses, credentials or artifacts
+examples/bench_guard/      stress and latency benchmark, adversarial corpus
 ```
 
 The policy engine and the supervisor are deterministic and take time as an

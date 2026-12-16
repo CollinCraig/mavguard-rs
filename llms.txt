@@ -35,8 +35,14 @@ live simulation test requires a local ArduCopter SITL binary and parameter file:
     MAVGUARD_SITL_PARM=/path/to/ardupilot/Tools/autotest/default_params/copter.parm \
         cargo test --test sitl_live -- --ignored --nocapture
 
-Physical bench and flight verification on the Raspberry Pi 5 and Pixhawk 6C
-are pending.
+Run the stress and latency benchmark and the adversarial corpus locally (no
+hardware or simulator needed; exits 1 if any invariant fails):
+
+    cargo run --release --example bench_guard
+
+The supervisor has run on a physical Pixhawk 6C over USB, from a Windows PC
+and natively on a Raspberry Pi 5 (transcripts in verification/). TELEM2 UART
+wiring and flight tests are pending.
 
 ## Repository map
 
@@ -46,5 +52,6 @@ are pending.
 - src/policy.rs evaluates commands and setpoints. src/supervisor.rs tracks control authority.
 - tests/loopback.rs exercises the daemon over sockets. tests/sitl_live.rs drives ArduCopter SITL.
 - tests/security_regressions.rs holds one regression test per finding of the 2026-12-15 security audit.
+- examples/bench_guard/ is the benchmark; tests/adversarial_corpus.rs runs its corpus under cargo test.
 - README.md documents the command limits, hardware setup and recorded SITL results.
 - LICENSE contains the MIT license.

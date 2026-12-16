@@ -2,12 +2,32 @@
 name = "mavguard-rs"
 version = "0.1.0"
 edition = "2021"
+# The compiler on the Raspberry Pi 5 (Debian 13). CI tests with it.
+rust-version = "1.85"
 license = "MIT"
 description = "MAVLink v2 safety supervisor that sits between a flight controller and untrusted companion software"
 repository = "https://github.com/CollinCraig/mavguard-rs"
 readme = "README.md"
 keywords = ["mavlink", "ardupilot", "safety", "drone", "uav"]
-categories = ["aerospace", "embedded", "network-programming"]
+categories = [
+    "aerospace::drones",
+    "aerospace::protocols",
+    "aerospace::unmanned-aerial-vehicles",
+    "embedded",
+    "network-programming",
+]
+# Repository tooling and hardware bench transcripts stay on GitHub. The
+# published crate keeps the sources, tests, benchmark example, shipped
+# configuration and systemd unit.
+exclude = [
+    ".github/",
+    ".gitattributes",
+    ".gitignore",
+    "llms.txt",
+    "scripts/",
+    "tools/",
+    "verification/",
+]
 
 [lib]
 name = "mavguard"
