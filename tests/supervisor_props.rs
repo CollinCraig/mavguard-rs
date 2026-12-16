@@ -61,6 +61,9 @@ const CONTROL_COMMANDS: &[u16] = &[
 ];
 const COPTER_RTL: u32 = 6;
 const COPTER_LAND: u32 = 9;
+/// LOITER, RTL, LAND, BRAKE, SMART_RTL: what the loader accepts in
+/// allowed_modes and as the watchdog fallback.
+const SAFE_MODES: [u32; 5] = [5, 6, 9, 17, 21];
 
 /// The shipped configuration: the properties are claims about what flies.
 fn shipped() -> GuardConfig {
@@ -584,12 +587,16 @@ proptest! {
     }
 
     /// The loader refuses every configuration in which the companion could
-    /// request the guided mode, whatever number that mode has.
+    /// request the guided mode, whatever number that mode has, and every
+    /// mode or fallback outside LOITER, RTL, LAND, BRAKE and SMART_RTL.
     #[test]
     fn config_never_allows_the_guided_mode(
-        allowed in prop::collection::vec(0u32..=28, 0..6),
-        guided in 0u32..=28,
-        fallback in 0u32..=28,
+        allowed in prop::collection::vec(
+            prop_oneof![3 => prop::sample::select(SAFE_MODES.to_vec()), 1 => 0u32..=28],
+            0..6,
+        ),
+        guided in prop_oneof![1 => Just(4u32), 1 => 0u32..=28],
+        fallback in prop_oneof![3 => prop::sample::select(SAFE_MODES.to_vec()), 1 => 0u32..=28],
     ) {
         let text = include_str!("../config/x500_v2.toml")
             .replace("allowed_modes = [5, 6, 9, 17]", &format!("allowed_modes = {allowed:?}"))
@@ -605,9 +612,14 @@ proptest! {
                 prop_assert!(!c.guard.policy.commands.allowed_modes.contains(&guided));
                 prop_assert_ne!(c.guard.supervisor.fallback_mode, guided);
                 prop_assert_eq!(c.guard.supervisor.guided_mode, guided);
+                prop_assert!(allowed.iter().all(|m| SAFE_MODES.contains(m)));
+                prop_assert!(SAFE_MODES.contains(&fallback));
             }
             Err(e) => prop_assert!(
-                allowed.contains(&guided) || fallback == guided,
+                allowed.contains(&guided)
+                    || fallback == guided
+                    || !allowed.iter().all(|m| SAFE_MODES.contains(m))
+                    || !SAFE_MODES.contains(&fallback),
                 "rejected for another reason: {e}"
             ),
         }

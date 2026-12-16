@@ -98,7 +98,8 @@ allow = [
 # 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE.
 # GUIDED (guided_mode) is refused here at load time: a companion that could
 # request it would be able to undo a pilot mode switch or a failsafe. Only
-# the pilot or ground station puts the vehicle into GUIDED.
+# the pilot or ground station puts the vehicle into GUIDED. Any mode other
+# than 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE and 21 SMART_RTL is refused too.
 allowed_modes = [5, 6, 9, 17]
 
 # COMPONENT_ARM_DISARM above forwards a normal disarm only. Arming from the
@@ -127,7 +128,8 @@ companion_heartbeat_timeout_ms = 500
 
 # ArduCopter mode commanded when the companion goes silent while the vehicle
 # is armed in GUIDED. 5 = LOITER (needs a position estimate and puts the
-# throttle stick in authority, so the pilot should hold it at mid).
+# throttle stick in authority, so the pilot should hold it at mid). Must be
+# one of 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE, 21 SMART_RTL.
 watchdog_fallback_mode = 5
 retry_interval_ms = 1000
 

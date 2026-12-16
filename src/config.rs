@@ -38,6 +38,32 @@ pub const DEFAULT_ALLOW: &[u16] = &[
 /// heartbeats, before the supervisor has seen the change and yielded.
 pub const DEFAULT_ALLOWED_MODES: &[u32] = &[5, 6, 9, 17];
 
+/// The only ArduCopter modes `allowed_modes` and `watchdog_fallback_mode` may
+/// name: LOITER, RTL, LAND, BRAKE and SMART_RTL. Each one holds, stops or
+/// brings the vehicle home or down under autopilot control. Anything else
+/// (STABILIZE, ACRO, ALT_HOLD, AUTO, FLIP, THROW, GUIDED_NOGPS and the rest)
+/// either hands the vehicle to the sticks without a pilot asking for it, or
+/// gives a companion a second way to fly it.
+pub const COPTER_SAFE_MODES: &[(u32, &str)] = &[
+    (5, "LOITER"),
+    (6, "RTL"),
+    (9, "LAND"),
+    (17, "BRAKE"),
+    (21, "SMART_RTL"),
+];
+
+fn is_safe_mode(mode: u32) -> bool {
+    COPTER_SAFE_MODES.iter().any(|(m, _)| *m == mode)
+}
+
+fn safe_mode_list() -> String {
+    COPTER_SAFE_MODES
+        .iter()
+        .map(|(m, n)| format!("{m} {n}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Smallest `vehicle_state_timeout_ms` accepted when the guard does not set
 /// the autopilot's heartbeat rate itself: two intervals of ArduPilot's fixed
 /// 1 Hz HEARTBEAT.
@@ -483,6 +509,25 @@ impl Config {
             return err(format!(
                 "[commands] allowed_modes must not contain guided_mode ({}): a companion that can request it could reverse a pilot mode switch or a failsafe",
                 w.guided_mode
+            ));
+        }
+        if let Some(bad) = c
+            .allowed_modes
+            .as_deref()
+            .unwrap_or(DEFAULT_ALLOWED_MODES)
+            .iter()
+            .find(|m| !is_safe_mode(**m))
+        {
+            return err(format!(
+                "[commands] allowed_modes: mode {bad} is not one of the ArduCopter modes a companion may request ({})",
+                safe_mode_list()
+            ));
+        }
+        if !is_safe_mode(w.watchdog_fallback_mode) {
+            return err(format!(
+                "[watchdog] watchdog_fallback_mode {} is not one of {}",
+                w.watchdog_fallback_mode,
+                safe_mode_list()
             ));
         }
 
@@ -966,7 +1011,7 @@ dir = "audit"
         .contains("guided_mode"));
         assert!(with("[commands]\nallowed_modes = [5, 6, 9, 17]").is_ok());
         assert!(with(
-            "[commands]\nallowed_modes = [4, 5]\n[watchdog]\nguided_mode = 20\nwatchdog_fallback_mode = 5"
+            "[commands]\nallowed_modes = [5, 6]\n[watchdog]\nguided_mode = 20\nwatchdog_fallback_mode = 5"
         )
         .is_ok());
         assert!(
@@ -1000,6 +1045,34 @@ dir = "audit"
             ),
             (Some(1), Some(191))
         );
+    }
+
+    /// L2: allowed_modes and the watchdog fallback are limited to LOITER,
+    /// RTL, LAND, BRAKE and SMART_RTL. GUIDED keeps its own, earlier error.
+    #[test]
+    fn l2_modes_are_limited_to_the_safe_copter_set() {
+        // STABILIZE, ACRO, ALT_HOLD, AUTO, CIRCLE, DRIFT, SPORT, FLIP,
+        // AUTOTUNE, POSHOLD, THROW, GUIDED_NOGPS, AUTO_RTL, and junk.
+        for bad in [0u32, 1, 2, 3, 7, 11, 13, 14, 15, 16, 18, 20, 27, 99] {
+            let e = error_of(with(&format!("[commands]\nallowed_modes = [5, {bad}]")));
+            assert!(
+                e.contains("allowed_modes") && e.contains(&format!("mode {bad} ")),
+                "{bad}: {e}"
+            );
+            let e = error_of(with(&format!("[watchdog]\nwatchdog_fallback_mode = {bad}")));
+            assert!(e.contains("watchdog_fallback_mode"), "{bad}: {e}");
+        }
+        assert!(error_of(with("[commands]\nallowed_modes = [4, 5]")).contains("guided_mode"));
+        let c = with("[commands]\nallowed_modes = [5, 6, 9, 17, 21]\n[watchdog]\nwatchdog_fallback_mode = 21")
+            .unwrap();
+        assert_eq!(c.guard.policy.commands.allowed_modes, vec![5, 6, 9, 17, 21]);
+        assert_eq!(c.guard.supervisor.fallback_mode, 21);
+        for (mode, _) in COPTER_SAFE_MODES {
+            assert!(with(&format!("[watchdog]\nwatchdog_fallback_mode = {mode}")).is_ok());
+        }
+        // An empty list is the tightest choice and stays valid.
+        assert!(with("[commands]\nallowed_modes = []").is_ok());
+        assert!(DEFAULT_ALLOWED_MODES.iter().all(|m| is_safe_mode(*m)));
     }
 
     #[test]

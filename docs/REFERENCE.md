@@ -385,8 +385,14 @@ Read this before trusting the envelope.
   GCS failsafe if that matters for your operation.
 - MAVLink 2 signing is passed through, not validated. A signed companion
   frame that has to be rewritten is re-emitted unsigned.
-- Mode numbers in the defaults are ArduCopter's. Other vehicle types need
-  `guided_mode`, `watchdog_fallback_mode` and `allowed_modes` changed.
+- Mode numbers are ArduCopter's. The loader accepts only LOITER, RTL, LAND,
+  BRAKE and SMART_RTL (5, 6, 9, 17, 21) in `allowed_modes` and as
+  `watchdog_fallback_mode`, so a mode that hands the vehicle to the sticks
+  (STABILIZE, ALT_HOLD, ACRO) or flies it some other way (AUTO,
+  GUIDED_NOGPS) cannot be configured by mistake. Other vehicle types number
+  their modes differently and need `COPTER_SAFE_MODES` in `src/config.rs`
+  changed as well as `guided_mode`, `watchdog_fallback_mode` and
+  `allowed_modes`.
 - This software has been tested against ArduCopter SITL, not flown on
   hardware by its tests. Treat it as one layer, test it on your airframe
   with props off first, and keep a pilot on the sticks.
@@ -478,7 +484,7 @@ mavguard does not authenticate clients.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `allow` | takeoff, land, RTL, set mode, yaw, request message, message interval | Allowlisted commands, by name or number. Arming is not in the default |
-| `allowed_modes` | `[5, 6, 9, 17]` | Modes `DO_SET_MODE` may select (LOITER, RTL, LAND, BRAKE). Must not contain `guided_mode` |
+| `allowed_modes` | `[5, 6, 9, 17]` | Modes `DO_SET_MODE` may select (LOITER, RTL, LAND, BRAKE). Must not contain `guided_mode`, and may only name 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE and 21 SMART_RTL |
 | `allow_arm` | false | Let an allowlisted `COMPONENT_ARM_DISARM` arm. Off, the companion can disarm but arming is left to the pilot. Requires `COMPONENT_ARM_DISARM` in `allow`. The shipped configurations keep it off |
 | `allow_param_set` | false | Forward `PARAM_SET` |
 | `param_allowlist` | `[]` | If not empty, the only parameters `PARAM_SET` may touch |
@@ -489,7 +495,7 @@ mavguard does not authenticate clients.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `companion_heartbeat_timeout_ms` | 500 | Silence that trips the watchdog |
-| `watchdog_fallback_mode` | 5 | Mode commanded on a trip |
+| `watchdog_fallback_mode` | 5 | Mode commanded on a trip. One of 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE and 21 SMART_RTL |
 | `retry_interval_ms` | 1000 | Repeat interval until the mode change is confirmed |
 | `guided_mode` | 4 | The mode in which companions have authority |
 | `vehicle_state_timeout_ms` | 500 | Autopilot heartbeat age after which companion control is refused (`vehicle_state_stale`). At least two intervals at `heartbeat_rate_hz`, at least 2000 with `request_streams = false` (ArduPilot then sends 1 Hz), and no longer than `vehicle_heartbeat_timeout_ms` |
@@ -703,9 +709,10 @@ every step these must hold:
 7. Every loss of authority to the pilot is in the audit log, exactly once.
 
 Three more properties cover the bare state machine, the configuration
-loader (no input makes it accept GUIDED in `allowed_modes`), and the
-specific race of a companion repeating a mode request at a random period
-while the mode changes at a random moment between heartbeats. Each property
+loader (no input makes it accept GUIDED in `allowed_modes`, or a mode
+outside LOITER, RTL, LAND, BRAKE and SMART_RTL there or as the fallback),
+and the specific race of a companion repeating a mode request at a random
+period while the mode changes at a random moment between heartbeats. Each property
 runs 512 cases of up to 160 steps. One plain test builds the configuration
 the loader refuses, with GUIDED allowed, and checks that the harness reports
 invariant 1 on the two-step history that exposes it, so the properties are

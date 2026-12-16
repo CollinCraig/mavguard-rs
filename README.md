@@ -152,8 +152,11 @@ Read this before trusting the envelope.
   watchdog. MAVLink 2 signing is passed through, not validated.
 - **If mavguard stops,** the companion is cut off and the autopilot keeps its
   last GUIDED target. Configure the autopilot's GCS failsafe.
-- **ArduCopter only by default.** Other vehicle types need `guided_mode`,
-  `watchdog_fallback_mode` and `allowed_modes` changed.
+- **ArduCopter only.** `allowed_modes` and the watchdog fallback are limited
+  at load time to LOITER, RTL, LAND, BRAKE and SMART_RTL. Other vehicle types
+  number their modes differently and need that list in `src/config.rs`
+  changed as well as `guided_mode`, `watchdog_fallback_mode` and
+  `allowed_modes`.
 - **Not flight tested.** Treat it as one layer, test on your airframe with
   props off first, and keep a pilot on the sticks.
 
