@@ -514,13 +514,26 @@ impl Supervisor {
                         self.trip(now_ms, actions);
                     }
                 } else if v.armed {
-                    // Still in guided: the fallback has not taken effect.
-                    if now_ms.saturating_sub(trip.last_action_ms) >= self.cfg.retry_interval_ms {
-                        // The previous command counts as refused only when a
-                        // heartbeat from at least half a retry interval after
-                        // it still reports guided. A heartbeat sent before the
-                        // autopilot acted on the command, or none at all,
-                        // proves nothing, and the retry repeats the same mode.
+                    // Still in guided as far as the guard knows: the fallback
+                    // has not taken effect. A retry, fallback or escalation,
+                    // goes out only on a fresh view of the vehicle. While the
+                    // newest heartbeat is older than vehicle_state_timeout_ms
+                    // the pilot may already have switched to a mode of their
+                    // own in a heartbeat that was lost, and a mode command
+                    // now would override it. The retry waits instead, and
+                    // the next heartbeat either shows guided (the retry goes
+                    // out at once) or shows the pilot's mode (retries end).
+                    let fresh =
+                        now_ms.saturating_sub(v.last_hb_ms) <= self.cfg.vehicle_state_timeout_ms;
+                    if fresh
+                        && now_ms.saturating_sub(trip.last_action_ms) >= self.cfg.retry_interval_ms
+                    {
+                        // The previous command counts as refused only when
+                        // this fresh heartbeat, from at least half a retry
+                        // interval after the command, still reports guided.
+                        // A heartbeat sent before the autopilot acted on the
+                        // command proves nothing, and the retry repeats the
+                        // same mode.
                         let refused =
                             v.last_hb_ms >= trip.last_action_ms + self.cfg.retry_interval_ms / 2;
                         let attempt = trip.attempts + 1;
@@ -750,6 +763,8 @@ pub(crate) mod tests {
         let mut s = flying(0);
         assert!(has_trip(&s.tick(501)));
         assert!(s.tick(1000).is_empty());
+        // Retries need a fresh autopilot heartbeat that still shows GUIDED.
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200);
         let a = s.tick(1501);
         assert!(matches!(
             events(&a)[0],
@@ -759,10 +774,16 @@ pub(crate) mod tests {
         // Heartbeat recovery alone does not cancel the fallback or unblock.
         s.on_companion_heartbeat(255, 190, 1600);
         assert_eq!(s.gate_control(1600), Err("watchdog_tripped"));
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 2200);
         let a = s.tick(2501);
+        // The third attempt is the LAND escalation (see the L3 tests).
         assert!(matches!(
             events(&a)[0],
-            Event::WatchdogTrip { attempt: 3, .. }
+            Event::WatchdogTrip {
+                attempt: 3,
+                fallback_mode: 9,
+                ..
+            }
         ));
         // The autopilot reports LOITER: retries stop.
         let a = s.on_vehicle_heartbeat(1, 1, &hb(5, true), 2600);
@@ -811,7 +832,7 @@ pub(crate) mod tests {
         assert!(s.on_vehicle_heartbeat(1, 1, &hb(4, true), 2200).is_empty());
         assert_eq!(commanded(&s.tick(2501)), Some((3, 9, true)));
         // Escalation stays on for the rest of this trip.
-        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3000);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3100);
         assert!(s.tick(3400).is_empty());
         assert_eq!(commanded(&s.tick(3501)), Some((4, 9, true)));
         // The autopilot accepts LAND: retries stop.
@@ -830,20 +851,80 @@ pub(crate) mod tests {
         assert_eq!(commanded(&a), Some((1, 5, false)));
     }
 
-    /// L3: without a heartbeat that clearly postdates the command, a retry is
-    /// not counted as refused and never escalates.
+    /// Review fix: a retry, and above all the LAND escalation, goes out only
+    /// on a fresh view of the vehicle. With the newest heartbeat older than
+    /// vehicle_state_timeout_ms the pilot may have switched modes unseen, so
+    /// the retry waits for the next heartbeat instead of overriding them.
     #[test]
-    fn l3_no_escalation_without_evidence_of_refusal() {
+    fn l3_stale_heartbeat_holds_back_the_escalation() {
+        // Two refusals, so the next retry would be LAND.
+        let two_refusals = || {
+            let mut s = flying(0);
+            assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
+            s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200);
+            assert_eq!(commanded(&s.tick(1501)), Some((2, 5, false)));
+            // The last heartbeat, then silence.
+            s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1900);
+            s
+        };
+        let mut s = two_refusals();
+        // Due at 2501, but the newest heartbeat is 601 ms old.
+        assert!(s.tick(2501).is_empty());
+        assert!(s.tick(2900).is_empty());
+        assert_eq!(s.state(), State::WatchdogTripped);
+        // A fresh heartbeat that still shows GUIDED releases it at once.
+        assert_eq!(
+            commanded(&s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3000)),
+            Some((3, 9, true))
+        );
+        // Re-commanding LAND waits for fresh state just the same.
+        assert!(s.tick(4000).is_empty());
+        assert!(s.tick(4400).is_empty());
+
+        // The plain LOITER retry is held back too.
         let mut s = flying(0);
         assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
-        // Heartbeats only shortly after each command: the autopilot may not
-        // have acted on it yet when they were sent.
-        for (hb_at, retry_at, attempt) in
-            [(600u64, 1501u64, 2u32), (1600, 2501, 3), (2600, 3501, 4)]
-        {
-            s.on_vehicle_heartbeat(1, 1, &hb(4, true), hb_at);
-            assert_eq!(commanded(&s.tick(retry_at)), Some((attempt, 5, false)));
+        assert!(s.tick(1501).is_empty());
+        assert!(s.tick(2501).is_empty());
+    }
+
+    /// Review fix: when the first fresh heartbeat after a stale spell shows a
+    /// mode the pilot chose, retries and the escalation end there.
+    #[test]
+    fn l3_fresh_pilot_mode_ends_the_retries() {
+        let mut s = flying(0);
+        assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200);
+        assert_eq!(commanded(&s.tick(1501)), Some((2, 5, false)));
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1900);
+        assert!(s.tick(2501).is_empty(), "stale: LAND held back");
+        // The pilot switched to ALT_HOLD in a lost heartbeat.
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(2, true), 3000);
+        assert_eq!(
+            a,
+            vec![Action::Report(Event::FallbackConfirmed {
+                mode: 2,
+                latency_ms: 2499
+            })]
+        );
+        for t in [3500u64, 4000, 5000] {
+            s.on_vehicle_heartbeat(1, 1, &hb(2, true), t);
+            assert!(s.tick(t + 1).is_empty(), "t={t}");
         }
+        assert_eq!(s.vehicle_mode(), Some(2));
+
+        // Same after the escalation was already sent: LAND is not repeated
+        // over the pilot's STABILIZE.
+        let mut s = flying(0);
+        s.tick(501);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200);
+        s.tick(1501);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 2200);
+        assert_eq!(commanded(&s.tick(2501)), Some((3, 9, true)));
+        assert!(s.tick(3501).is_empty(), "stale: LAND not repeated");
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(0, true), 3600);
+        assert!(commanded(&a).is_none());
+        assert!(s.tick(4601).is_empty());
     }
 
     #[test]

@@ -271,8 +271,13 @@ GUIDED, the guard:
    `escalate_after_refusals` refusals (default 2) the retries command
    `escalation_mode` (default 9, LAND) instead, written to the audit log
    with `escalated: true` and announced as `WATCHDOG ESCALATE`. LAND needs
-   no position estimate. A companion heartbeat that comes back meanwhile
-   changes nothing, because the trip is latched (see below).
+   no position estimate. Every retry after the first command, LOITER or
+   LAND, waits while the newest autopilot heartbeat is older than
+   `vehicle_state_timeout_ms`: the pilot may have switched modes in a lost
+   heartbeat, and a mode command then would override them. The next
+   heartbeat either still shows GUIDED, and the retry goes out at once, or
+   shows another mode, and the retries end. A companion heartbeat that comes
+   back meanwhile changes nothing, because the trip is latched (see below).
 3. writes `WATCHDOG_TRIP` to the audit log and blocks companion control.
 
 Both frames travel on a separate urgent lane to the flight controller link.

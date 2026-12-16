@@ -694,9 +694,18 @@ proptest! {
                         prop_assert!(*m == fallback || *m == escalation, "mode {}", m);
                         prop_assert_ne!(*m, guided);
                     }
-                    Action::Report(Event::WatchdogTrip { .. }) => {
+                    Action::Report(Event::WatchdogTrip { attempt, .. }) => {
                         prop_assert_eq!(reported, Some((guided, true)));
                         prop_assert_eq!(state, State::WatchdogTripped);
+                        // A retry, LAND escalation included, never goes out on
+                        // a stale view: the pilot may have switched unseen.
+                        if *attempt > 1 {
+                            prop_assert!(
+                                vehicle_hb.is_some_and(|t| now - t <= state_timeout),
+                                "retry {} on a stale autopilot heartbeat",
+                                attempt
+                            );
+                        }
                     }
                     Action::Report(Event::PilotOverride { to_mode, .. }) => {
                         prop_assert_ne!(*to_mode, guided);

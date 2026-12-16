@@ -2942,8 +2942,12 @@ pub(crate) mod tests {
         assert_eq!(to_fc(&out).len(), 4);
         assert!(urgent(&out).is_empty());
 
-        // The trip, and every retry, goes out on the urgent lane only.
-        for (now, attempt) in [(600u64, 1u64), (1600, 2), (2600, 3)] {
+        // The trip, and every retry, goes out on the urgent lane only. The
+        // autopilot keeps reporting GUIDED, so retries go out (they need a
+        // fresh heartbeat) and the third one escalates to LAND.
+        for (now, attempt, mode) in [(600u64, 1u64, 5.0), (1600, 2, 5.0), (2600, 3, 9.0)] {
+            r.now = now - 100;
+            assert!(urgent(&r.fc(id::HEARTBEAT, &hb(4, true).encode())).is_empty());
             r.now = now;
             let out = r.tick();
             let u = urgent(&out);
@@ -2955,7 +2959,7 @@ pub(crate) mod tests {
             );
             assert_eq!(u[0].msgid, id::SET_POSITION_TARGET_LOCAL_NED);
             let c = CommandLong::decode(&u[1].payload_padded());
-            assert_eq!((c.command, c.params[1]), (cmd::DO_SET_MODE, 5.0));
+            assert_eq!((c.command, c.params[1]), (cmd::DO_SET_MODE, mode));
             assert!(u.iter().all(|f| (f.sysid, f.compid) == (1, 194)));
             assert_eq!(
                 r.events(Kind::WatchdogTrip).last().unwrap().detail["attempt"],
