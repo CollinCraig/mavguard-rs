@@ -13,6 +13,12 @@
 # and the serial login console is disabled.
 fc = "serial:///dev/ttyAMA0:921600"
 
+# Over UDP (SITL, a radio bridge) the autopilot's address is required, and
+# datagrams from any other sender are refused. Port 0 accepts any port from
+# that address.
+# fc = "udp://127.0.0.1:14551"
+# fc_peer = "127.0.0.1:14555"
+
 # Where companion software connects. There is no authentication on these
 # sockets, so keep them on loopback. Anything that can reach them can command
 # the vehicle within the limits below.
@@ -27,6 +33,8 @@ vehicle_compid = 1   # MAV_COMP_ID_AUTOPILOT1
 guard_sysid = 1      # frames originated by mavguard use this identity
 guard_compid = 194   # MAV_COMP_ID_ONBOARD_COMPUTER4, must be unique on the vehicle
 emit_heartbeat = true # 1 Hz HEARTBEAT, custom_mode carries the supervisor state
+gcs_sysid = 255      # SYSID_MYGCS: companion heartbeats from it are never forwarded
+allow_broadcast_component = false # require target_component = vehicle_compid
 
 [limits]
 # Every value in this section is mandatory. All altitudes are meters above

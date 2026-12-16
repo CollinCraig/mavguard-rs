@@ -232,6 +232,9 @@ pub struct ParserStats {
     pub unverified: u64,
     /// Candidate frames rejected because the checksum did not match.
     pub crc_errors: u64,
+    /// MAVLink 1 candidates rejected at the header because the declared
+    /// payload is longer than the message can be.
+    pub length_errors: u64,
     /// Bytes discarded while hunting for a start-of-frame marker.
     pub junk_bytes: u64,
 }
@@ -304,6 +307,11 @@ impl Parser {
                     self.stats.junk_bytes += 1;
                     self.pos += 1;
                 }
+                Candidate::BadLength => {
+                    self.stats.length_errors += 1;
+                    self.stats.junk_bytes += 1;
+                    self.pos += 1;
+                }
                 Candidate::Frame(frame) => {
                     self.pos += frame.raw.len();
                     if frame.verified {
@@ -372,14 +380,23 @@ impl Parser {
             return Candidate::NeedMore;
         }
         let len = avail[1] as usize;
+        let msgid = avail[5] as u32;
+        let info = msg_info(msgid);
+        // MAVLink 1 carries no extension fields, so a known message can never
+        // be longer than its table length. Rejecting at the header, before
+        // waiting for the payload or computing a checksum, keeps a stream of
+        // 0xFE bytes (each one a candidate announcing a 254 byte DEBUG
+        // message) from costing a 260 byte CRC per input byte.
+        if info.is_some_and(|i| len > i.max_len as usize) {
+            return Candidate::BadLength;
+        }
         let body_end = HEADER_LEN_V1 + len;
         let total = body_end + CRC_LEN;
         if avail.len() < total {
             return Candidate::NeedMore;
         }
-        let msgid = avail[5] as u32;
         let wire_crc = u16::from_le_bytes([avail[body_end], avail[body_end + 1]]);
-        let verified = match msg_info(msgid) {
+        let verified = match info {
             Some(info) => {
                 if frame_checksum(&avail[1..body_end], info.crc_extra) != wire_crc {
                     return Candidate::Reject { crc_error: true };
@@ -407,6 +424,7 @@ impl Parser {
 enum Candidate {
     NeedMore,
     Reject { crc_error: bool },
+    BadLength,
     Frame(Frame),
 }
 
@@ -605,13 +623,14 @@ mod tests {
 
     #[test]
     fn false_start_marker_delays_but_never_loses_real_frames() {
-        // A stray 0xFE followed by 0xFF looks like a MAVLink 1 header that
-        // announces a 255 byte payload. The parser has to wait for that many
-        // bytes before it can reject the candidate. The reference C parser
-        // would then discard everything it consumed. This one rescans, so
-        // every real frame inside the bogus candidate is recovered.
+        // A stray MAVLink 1 header that announces a 255 byte ENCAPSULATED_DATA
+        // payload (a length that message can have, so it passes the header
+        // length check). The parser has to wait for that many bytes before it
+        // can reject the candidate. The reference C parser would then discard
+        // everything it consumed. This one rescans, so every real frame inside
+        // the bogus candidate is recovered.
         let hb = hex(HB);
-        let mut stream = vec![0xFE, 0xFF];
+        let mut stream = vec![0xFE, 0xFF, 0, 0, 0, 131];
         for _ in 0..13 {
             stream.extend_from_slice(&hb);
         }
@@ -686,5 +705,53 @@ mod tests {
         }
         assert!(p.buf.capacity() < 16 * 1024);
         assert_eq!(p.stats().frames, 10_000);
+    }
+
+    /// MG-8: a flood of 0xFE bytes used to open a 254 byte MAVLink 1
+    /// candidate at every byte and compute a CRC over it before rejecting it
+    /// (2.2 MB/s in release in the audit). Every candidate is now refused at
+    /// the header: no checksum is computed and no payload is awaited.
+    #[test]
+    fn stx_v1_flood_is_rejected_at_the_header_without_checksums() {
+        let mut p = Parser::new();
+        let chunk = vec![STX_V1; 4096];
+        for _ in 0..64 {
+            p.push(&chunk);
+            assert!(p.next_frame().is_none());
+            // Nothing is held back waiting for a payload that never comes.
+            assert!(p.pending() < HEADER_LEN_V1, "pending {}", p.pending());
+        }
+        let s = p.stats();
+        assert_eq!(s.crc_errors, 0, "no checksum may be computed");
+        assert!(s.length_errors >= 64 * 4096 - 64 * HEADER_LEN_V1 as u64);
+        // A real frame after the flood is still found. The last few flood
+        // bytes cannot form a header yet; a short gap resolves them.
+        let hb = hex(HB_V1);
+        p.push(&[0u8; 16]);
+        p.push(&hb);
+        let f = p.next_frame().expect("frame after flood");
+        assert_eq!(f.raw, hb);
+        assert_eq!(f.version, Version::V1);
+    }
+
+    #[test]
+    fn mavlink1_length_is_checked_against_the_message_table() {
+        // HEARTBEAT (max 9 bytes) announcing 10 bytes: refused at the header.
+        let mut bytes = hex(HB_V1);
+        bytes[1] = 10;
+        let mut p = Parser::new();
+        p.push(&bytes[..HEADER_LEN_V1]);
+        assert!(p.next_frame().is_none());
+        assert_eq!(p.stats().length_errors, 1);
+        // An unknown message id cannot be length-checked and is returned
+        // unverified, as before.
+        let mut unknown = vec![STX_V1, 2, 0, 9, 9, 3, 1, 2, 0x11, 0x22];
+        assert!(msg_info(3).is_none());
+        unknown.extend_from_slice(&hex(HB_V1));
+        let mut p = Parser::new();
+        p.push(&unknown);
+        let f = p.next_frame().unwrap();
+        assert!(!f.verified);
+        assert_eq!(p.next_frame().unwrap().raw, hex(HB_V1));
     }
 }

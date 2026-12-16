@@ -89,10 +89,18 @@ carry the vehicle across a limit. If you raise `GUID_TIMEOUT` on the
 autopilot, raise `velocity_horizon_s` with it.
 
 **Geofence cylinder.** `max_radius_m` around home. Home comes from
-`HOME_POSITION`; until that arrives, the first valid position fix is used. A
-position target outside the cylinder is dropped. A velocity that would leave
-the cylinder within the look-ahead horizon is scaled down, and on or outside
-the boundary only the component pointing back at home is kept.
+`HOME_POSITION`; until that arrives, the first valid position fix is used,
+and that fallback is latched again only when the guard sees the vehicle arm.
+A vehicle that is already armed when the guard first sees it, or that arms
+while its heartbeat is missing, keeps the earlier fallback and the guard asks
+the autopilot for `HOME_POSITION` (with `request_streams`, the default); a
+heartbeat gap in flight never moves home
+to the current position. A position target outside the cylinder is dropped.
+A velocity that would leave the cylinder within the look-ahead horizon is
+scaled down. On or outside the boundary only the component pointing back at
+home is kept, and its speed is capped so the look-ahead ends no farther than
+the far edge of the cylinder: an inbound setpoint cannot carry the vehicle
+through the fence and out the other side.
 
 **Rate limits.** Horizontal speed is scaled as a vector so direction is
 preserved. Climb rate, descent rate and yaw rate are clamped individually.
@@ -119,7 +127,7 @@ how to validate can be put on the allowlist:
 | `NAV_LAND`, `NAV_RETURN_TO_LAUNCH` | none |
 | `DO_SET_MODE` | custom mode must be in `allowed_modes`, which can never contain `guided_mode` |
 | `COMPONENT_ARM_DISARM` | forced arm and forced disarm refused |
-| `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s` |
+| `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s`. Rate 0, which ArduPilot reads as "use the default slew rate", is replaced with the limit. Negative rates are refused |
 | `DO_CHANGE_SPEED` | clamped to the rate limits |
 | `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz or stopped |
 
@@ -152,6 +160,31 @@ telemetry go stale anyway, the guard asks the autopilot for its streams again
 on the next tick and then once a second until they are back. A companion frame that claims the autopilot's or the guard's own
 system and component id is dropped, as is any frame whose message id is not
 in the dialect table (its checksum cannot be verified).
+
+The never-passthrough list (`NEVER_PASSTHROUGH` in `src/policy.rs`) was
+reviewed against the whole dialect table and covers the messages that can
+move the vehicle, change its configuration, mission, fence, rally points,
+home or failsafe inputs, or feed it sensor and position data: setpoints, mission and fence items, gimbal and
+camera control, `GPS_INPUT`, `HIL_*`, vision and mocap positions,
+`GLOBAL_POSITION_INT` (a follow-me target), `RADIO_STATUS` (stream
+throttling), ADS-B and avoidance reports, ESC and actuator commands, logging
+and storage control. A unit test pins it against the whole table, so a new
+dialect entry has to be reviewed before the build passes.
+
+**Addressing.** A setpoint, command or `PARAM_SET` is checked against this
+vehicle only if it is addressed to it: `target_system` must be
+`vehicle_sysid` and `target_component` must be `vehicle_compid`, or 0 when
+`allow_broadcast_component` is set. A setpoint for another system or
+component is dropped, and a command for one is refused with
+`MAV_RESULT_DENIED`.
+
+**Companion heartbeats.** Every companion heartbeat feeds the watchdog, but
+one is forwarded to the autopilot only if it does not claim the ground
+station's identity: a heartbeat from system `gcs_sysid` (255, ArduPilot's
+default `SYSID_MYGCS`) or with type `MAV_TYPE_GCS` is withheld, because it
+could keep the autopilot's GCS failsafe quiet. With `companion_sysid` and
+`companion_compid` set, a heartbeat from any other identity is withheld too.
+Each withheld identity (up to 16) is written to the audit log once.
 
 ### Companion heartbeat watchdog
 
@@ -214,6 +247,29 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
 | 2 | `YIELDED_TO_PILOT` | blocked until the vehicle is back in GUIDED |
 | 3 | `WATCHDOG_TRIPPED` | blocked until the vehicle leaves and re-enters GUIDED |
 
+### Link hardening
+
+- **Flight controller peer.** A `udp://` flight controller link needs
+  `fc_peer`, the autopilot's address. Datagrams from any other sender are
+  refused, counted and reported (`fc_datagram_refused`, at most once a
+  second), and nothing is ever sent to them. Port 0 in `fc_peer` accepts any
+  port from that address and pins the first sender until 30 s of silence.
+- **Flight controller first.** The flight controller has its own event
+  queue, and the event loop serves it before any companion, so a busy
+  companion link cannot delay the autopilot's heartbeat or position.
+- **Byte budgets.** Each companion peer may hand the parser 32 KiB per 100 ms
+  window, and each companion link 128 KiB. A peer that has been connected for
+  at least one window keeps a 4 KiB reserve even when other peers have used up
+  the link, so a flood from one local process, or from many UDP source ports,
+  cannot lock out the real companion. Bytes over budget are dropped before
+  they are parsed (`companion_rate_limited`, at most once a second per peer).
+  Dropped bytes only ever lose companion traffic; they never let anything
+  through.
+- **MAVLink 1 length check.** A MAVLink 1 header whose length is larger than
+  its message allows is rejected at the header, without waiting for the rest
+  of the frame or computing a checksum, so a stream of `0xFE` bytes costs no
+  CRC work.
+
 ## Scope and limits
 
 Read this before trusting the envelope.
@@ -226,6 +282,13 @@ Read this before trusting the envelope.
   vehicle or wind eats that margin. Size the envelope with margin, and keep the
   autopilot's own fence and failsafes configured. They are the last line, and
   the guard blocks companions from turning them off.
+- The yaw angle in a setpoint is not rate limited. A setpoint that sets an
+  absolute yaw turns the vehicle at the autopilot's own slew rate
+  (`ATC_SLEW_YAW` on ArduCopter). Set that at or below `max_yaw_rate_rad_s`.
+  `yaw_rate` fields and `CONDITION_YAW` are clamped.
+- Companion identity is not authenticated. A companion can claim any system
+  id other than the vehicle's, the guard's and `gcs_sysid`. Set
+  `companion_sysid` and `companion_compid` to pin the one that counts.
 - Position targets are bounded in space, not in speed. The autopilot flies to
   a position target at its own waypoint speed (8.9 m/s in the SITL flight
   below, with a 3 m/s velocity limit configured). Set the autopilot's
@@ -286,7 +349,8 @@ defaults and must be written out.
 
 | Key | Meaning |
 | --- | --- |
-| `fc` | Flight controller endpoint |
+| `fc` | Flight controller endpoint. Cannot be `tcp-listen://` |
+| `fc_peer` | The autopilot's `IP:PORT`. Required with a `udp://` `fc`, not allowed with any other kind. Port 0 accepts any port from that IP |
 | `companion` | List of endpoints companions connect to |
 
 Endpoint forms:
@@ -296,7 +360,7 @@ Endpoint forms:
 | `serial:///dev/ttyAMA0:921600` | Serial port, 8N1. Baud defaults to 921600. Reopened if the device disappears |
 | `tcp://host:port` | TCP client with reconnect and backoff |
 | `tcp-listen://host:port` | TCP server, up to 8 clients, each with its own parser. A client that stops reading is disconnected |
-| `udp://host:port` | UDP bound to that address. Peers are learned from their first datagram and forgotten after 30 s of silence |
+| `udp://host:port` | UDP bound to that address. As a companion endpoint, peers are learned from their first datagram and forgotten after 30 s of silence. As the `fc` endpoint, only `fc_peer` is accepted |
 | `udpout://host:port` | UDP sent to a fixed remote |
 
 Bind companion endpoints to loopback unless you have a reason not to.
@@ -311,6 +375,8 @@ mavguard does not authenticate clients.
 | `guard_sysid` | 1 | System id mavguard uses for frames it originates |
 | `guard_compid` | 194 | Component id for the same |
 | `emit_heartbeat` | true | Send the 1 Hz state heartbeat |
+| `gcs_sysid` | 255 | The ground station's system id (`SYSID_MYGCS`). Companion heartbeats from it are never forwarded. Must differ from `vehicle_sysid` |
+| `allow_broadcast_component` | false | Accept `target_component` 0 as addressed to the vehicle |
 
 ### `[limits]`
 
@@ -484,8 +550,8 @@ port.
 
 ## Verification
 
-All results below are from real runs on x86-64 Linux (Ubuntu 22.04) with
-Rust 1.100.1.
+Unless noted, all results below are from real runs on x86-64 Linux (Ubuntu
+22.04) with Rust 1.100.1.
 
 ```
 cargo fmt --all --check
@@ -497,7 +563,7 @@ cargo test
 | --- | --- |
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass, 0 warnings |
-| `cargo test` | 212 passed, 0 failed: 195 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, and 7 property tests |
+| `cargo test` | 212 passed, 0 failed: 195 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, and 7 property tests (before the 2026-12-15 hardening, below) |
 | `cargo test --test sitl_live -- --ignored` | 1 passed: 33 of 33 checks against live ArduCopter SITL |
 | `cargo build --release` | 1,229,408 byte stripped binary (x86-64, glibc) |
 | ARM64 cross build (musl, static) | 1,159,296 byte stripped binary. Built on x86-64, not executed there |
@@ -506,6 +572,18 @@ cargo test
 the Raspberry Pi 5. CI runs the three commands above on stable Rust, clippy
 and the tests again on Rust 1.85, and clippy plus a cross-linked build of the
 daemon for `aarch64-unknown-linux-gnu`.
+
+The security hardening of 2026-12-15 added `tests/security_regressions.rs`,
+one test per audit finding, and unit tests next to each fix. On Windows 11
+x86-64 with Rust 1.100.1, and again with Rust 1.85.0, `cargo test` passes
+250 tests, 0 failed: 223 unit tests, 10 loopback tests, 10 security
+regression tests (two of them run the daemon over real UDP and TCP sockets)
+and 7 property tests; `cargo clippy --all-targets -- -D warnings` and
+`cargo fmt --check` pass. Each regression test fails on the code before the
+fix, except the UDP peer test, which needs the new `fc_peer` setting to
+compile. In a release build 4 MiB of `0xFE` now parses in 33 ms with no
+checksum computed, and a companion flooded with 3.5 GB over 2.5 s by a second
+local connection still had all 50 of its setpoints forwarded.
 
 The unit tests cover the codec against pymavlink reference frames (CRC,
 CRC_EXTRA, truncation, zero extension, signing, MAVLink 1, resynchronization

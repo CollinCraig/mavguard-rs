@@ -15,6 +15,7 @@ use crate::policy::{
 use crate::supervisor::SupervisorConfig;
 use crate::transport::Endpoint;
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 /// Commands allowed when `[commands] allow` is not given.
@@ -75,6 +76,8 @@ struct RawConfig {
 #[serde(deny_unknown_fields)]
 struct RawLink {
     fc: String,
+    #[serde(default)]
+    fc_peer: Option<String>,
     companion: Vec<String>,
 }
 
@@ -86,6 +89,8 @@ struct RawIdentity {
     guard_sysid: u8,
     guard_compid: u8,
     emit_heartbeat: bool,
+    gcs_sysid: u8,
+    allow_broadcast_component: bool,
 }
 
 impl Default for RawIdentity {
@@ -96,6 +101,8 @@ impl Default for RawIdentity {
             guard_sysid: 1,
             guard_compid: 194,
             emit_heartbeat: true,
+            gcs_sysid: 255,
+            allow_broadcast_component: false,
         }
     }
 }
@@ -240,6 +247,10 @@ struct RawLog {
 pub struct Config {
     /// Flight controller endpoint.
     pub fc: Endpoint,
+    /// The only source a `udp://` flight controller endpoint accepts
+    /// datagrams from. Port 0 accepts any source port on that address and
+    /// pins the first sender. Always set for `udp://`, never for other kinds.
+    pub fc_peer: Option<SocketAddr>,
     /// Companion endpoints.
     pub companions: Vec<Endpoint>,
     /// Routing core settings.
@@ -282,6 +293,34 @@ impl Config {
         if matches!(fc, Endpoint::TcpListen { .. }) {
             return err("[link] fc cannot be a tcp-listen endpoint");
         }
+        // A udp:// endpoint learns its peers from incoming datagrams. For the
+        // flight controller that would let any process that can reach the
+        // port speak as the autopilot, so the one accepted source must be
+        // written down.
+        let fc_peer = match (&fc, raw.link.fc_peer.as_deref()) {
+            (Endpoint::UdpBind { .. }, None) => {
+                return err(
+                    "[link] fc_peer is required with a udp:// fc endpoint: set it to the autopilot's IP:PORT (port 0 accepts any source port from that IP)",
+                )
+            }
+            (Endpoint::UdpBind { .. }, Some(s)) => {
+                let addr: SocketAddr = s.parse().map_err(|_| {
+                    ConfigError(format!(
+                        "[link] fc_peer '{s}' is not an IP:PORT address (a literal IP, no host names)"
+                    ))
+                })?;
+                if addr.ip().is_unspecified() || addr.ip().is_multicast() {
+                    return err(format!(
+                        "[link] fc_peer '{s}' must be the autopilot's own unicast address"
+                    ));
+                }
+                Some(addr)
+            }
+            (_, Some(_)) => {
+                return err("[link] fc_peer applies only to a udp:// fc endpoint");
+            }
+            (_, None) => None,
+        };
         if raw.link.companion.is_empty() {
             return err("[link] companion needs at least one endpoint");
         }
@@ -307,6 +346,11 @@ impl Config {
         if idn.guard_sysid == idn.vehicle_sysid && idn.guard_compid == idn.vehicle_compid {
             return err(
                 "[identity] the guard must not use the autopilot's system and component id",
+            );
+        }
+        if idn.gcs_sysid == 0 || idn.gcs_sysid == idn.vehicle_sysid {
+            return err(
+                "[identity] gcs_sysid must be non-zero and differ from vehicle_sysid (set it to the autopilot's SYSID_MYGCS)",
             );
         }
 
@@ -472,6 +516,7 @@ impl Config {
 
         Ok(Config {
             fc,
+            fc_peer,
             companions,
             guard: GuardConfig {
                 policy: PolicyConfig {
@@ -514,6 +559,8 @@ impl Config {
                 guard_sysid: idn.guard_sysid,
                 guard_compid: idn.guard_compid,
                 emit_heartbeat: idn.emit_heartbeat,
+                gcs_sysid: idn.gcs_sysid,
+                allow_broadcast_component: idn.allow_broadcast_component,
                 request_streams: t.request_streams,
                 position_rate_hz: t.position_rate_hz,
                 heartbeat_rate_hz: t.heartbeat_rate_hz,
@@ -586,6 +633,8 @@ dir = "audit"
             (1, 1)
         );
         assert_eq!((g.guard_sysid, g.guard_compid), (1, 194));
+        assert_eq!(g.gcs_sysid, 255);
+        assert!(!g.allow_broadcast_component);
         assert!(!g.policy.commands.allow_param_set);
         assert!(g.policy.limits.require_valid_telemetry);
         assert!(!g.policy.limits.allow_absolute_alt_frames);
@@ -736,6 +785,22 @@ dir = "audit"
         assert_eq!(c.guard.policy.commands.passthrough_msg_ids, vec![21, 20]);
     }
 
+    /// MG-6: every message id the audit found accepted on the passthrough
+    /// list is refused at load time, while the documented read-only ids
+    /// still load.
+    #[test]
+    fn mg6_control_capable_ids_are_refused_at_load() {
+        for id in crate::policy::tests::MG6_AUDIT_IDS {
+            let e = error_of(with(&format!("[commands]\npassthrough_msg_ids = [{id}]")));
+            assert!(e.contains("control path"), "{id}: {e}");
+        }
+        let c = with("[commands]\npassthrough_msg_ids = [4, 20, 21, 40, 43, 47, 51, 111]").unwrap();
+        assert_eq!(
+            c.guard.policy.commands.passthrough_msg_ids,
+            DEFAULT_PASSTHROUGH
+        );
+    }
+
     #[test]
     fn param_allowlist_requires_allow_param_set() {
         assert!(
@@ -757,6 +822,11 @@ dir = "audit"
             error_of(with("[identity]\nguard_sysid = 1\nguard_compid = 1")).contains("autopilot")
         );
         assert!(error_of(with("[identity]\nguard_compid = 0")).contains("non-zero"));
+        assert!(error_of(with("[identity]\ngcs_sysid = 0")).contains("gcs_sysid"));
+        assert!(error_of(with("[identity]\ngcs_sysid = 1")).contains("gcs_sysid"));
+        let c = with("[identity]\ngcs_sysid = 250\nallow_broadcast_component = true").unwrap();
+        assert_eq!(c.guard.gcs_sysid, 250);
+        assert!(c.guard.allow_broadcast_component);
         assert!(error_of(with("[watchdog]\nwatchdog_fallback_mode = 4")).contains("differ"));
         // The guided mode can never be requested by a companion, whatever
         // number the operator assigns to it.
@@ -819,6 +889,43 @@ dir = "audit"
         )
         .unwrap();
         assert_eq!(c.companions.len(), 2);
+        assert_eq!(c.fc_peer, None);
+    }
+
+    /// MG-1: a udp:// flight controller endpoint must name the one source it
+    /// accepts, as a literal unicast IP:PORT. Other endpoint kinds have a
+    /// single peer by construction and must not set it.
+    #[test]
+    fn udp_fc_requires_an_explicit_peer() {
+        let udp = |peer: &str| {
+            replaced(
+                "fc = \"tcp://127.0.0.1:5760\"",
+                &format!("fc = \"udp://127.0.0.1:14560\"\n{peer}"),
+            )
+        };
+        assert!(error_of(udp("")).contains("fc_peer is required"));
+        for bad in [
+            "fc_peer = \"sitl.local:5760\"",
+            "fc_peer = \"127.0.0.1\"",
+            "fc_peer = \"127.0.0.1:99999\"",
+        ] {
+            assert!(error_of(udp(bad)).contains("not an IP:PORT"), "{bad}");
+        }
+        for bad in ["fc_peer = \"0.0.0.0:5760\"", "fc_peer = \"224.0.0.1:5760\""] {
+            assert!(error_of(udp(bad)).contains("unicast"), "{bad}");
+        }
+        let c = udp("fc_peer = \"127.0.0.1:5760\"").unwrap();
+        assert_eq!(c.fc_peer, Some("127.0.0.1:5760".parse().unwrap()));
+        let c = udp("fc_peer = \"127.0.0.1:0\"").unwrap();
+        assert_eq!(c.fc_peer.unwrap().port(), 0);
+        let c = udp("fc_peer = \"[::1]:5760\"").unwrap();
+        assert!(c.fc_peer.unwrap().is_ipv6());
+        // Not meaningful for a single-peer endpoint.
+        assert!(error_of(replaced(
+            "fc = \"tcp://127.0.0.1:5760\"",
+            "fc = \"tcp://127.0.0.1:5760\"\nfc_peer = \"127.0.0.1:5760\""
+        ))
+        .contains("applies only to a udp://"));
     }
 
     #[test]

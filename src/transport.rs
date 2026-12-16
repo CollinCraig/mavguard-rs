@@ -15,13 +15,20 @@
 //! such as a denial `COMMAND_ACK` go back to the client that sent the request
 //! and to nobody else.
 //!
+//! The flight controller link is opened with [`spawn_fc_link`]. It never has
+//! more than one peer: a `udp://` flight controller endpoint accepts datagrams
+//! only from the configured `fc_peer` address, and everything it sends goes to
+//! that one peer. A datagram from any other source is dropped and reported as
+//! [`LinkEvent::Refused`], so another process on the host cannot speak as the
+//! autopilot or receive the traffic meant for it.
+//!
 //! Outbound data queued while a link is disconnected is discarded, never
 //! replayed: a setpoint that was valid a second ago must not be delivered
 //! after a reconnect.
 
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -203,7 +210,19 @@ pub enum LinkEvent {
         /// Why.
         reason: String,
     },
+    /// Datagrams from a source this link does not accept were dropped. Sent
+    /// for the first refusal and then at most once per
+    /// [`REFUSED_REPORT_INTERVAL`] while refusals continue.
+    Refused {
+        /// Source of the most recent refused datagram.
+        from: String,
+        /// Datagrams refused on this link since it was opened.
+        total: u64,
+    },
 }
+
+/// Shortest interval between two [`LinkEvent::Refused`] reports of a link.
+pub const REFUSED_REPORT_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Bytes to send on a link.
 #[derive(Debug, Clone)]
@@ -268,13 +287,78 @@ pub struct LinkHandle {
     pub endpoint: Endpoint,
 }
 
-/// Open an endpoint and start its I/O task.
+/// Which remote parties a UDP link accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpPeers {
+    /// Learn up to [`MAX_PEERS`] peers from their datagrams (companions).
+    Many,
+    /// A fixed remote (`udpout://`). Datagrams from anyone else are refused.
+    Fixed(SocketAddr),
+    /// Exactly one peer, which must match this address. Port 0 matches any
+    /// source port on that address: the first matching sender is pinned, and
+    /// released only after [`UDP_PEER_IDLE`] of silence.
+    Pinned(SocketAddr),
+}
+
+/// True when `from` matches a configured peer address. Port 0 in `rule`
+/// matches any port. IPv4-mapped IPv6 sources compare equal to their IPv4
+/// form, so a dual-stack socket does not change the outcome.
+fn peer_matches(rule: SocketAddr, from: SocketAddr) -> bool {
+    let canon = |ip: IpAddr| ip.to_canonical();
+    canon(rule.ip()) == canon(from.ip()) && (rule.port() == 0 || rule.port() == from.port())
+}
+
+/// Open a companion endpoint and start its I/O task.
 ///
 /// Errors that an operator must fix (an address that cannot be bound) are
-/// returned immediately. Errors that can heal (the flight controller is not
-/// powered yet, a TCP peer is down) are retried in the background.
+/// returned immediately. Errors that can heal (a TCP peer is down) are
+/// retried in the background.
 pub async fn spawn_link(
     endpoint: &Endpoint,
+    link: LinkId,
+    events: EventTx,
+    out_queue: usize,
+) -> io::Result<LinkHandle> {
+    spawn(endpoint, None, link, events, out_queue).await
+}
+
+/// Open the flight controller endpoint and start its I/O task.
+///
+/// The link has at most one peer. For a `udp://` endpoint `fc_peer` is
+/// required: only datagrams from that address are accepted (port 0 accepts
+/// any source port on that address and pins the first sender), and outbound
+/// frames go to that peer alone. `fc_peer` must be `None` for every other
+/// endpoint kind, which have a single peer by construction.
+pub async fn spawn_fc_link(
+    endpoint: &Endpoint,
+    fc_peer: Option<SocketAddr>,
+    link: LinkId,
+    events: EventTx,
+    out_queue: usize,
+) -> io::Result<LinkHandle> {
+    match (endpoint, fc_peer) {
+        (Endpoint::UdpBind { .. }, None) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a udp:// flight controller link needs fc_peer",
+        )),
+        (Endpoint::UdpBind { .. }, Some(_)) => {
+            spawn(endpoint, fc_peer, link, events, out_queue).await
+        }
+        (_, Some(_)) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fc_peer applies only to a udp:// flight controller link",
+        )),
+        (Endpoint::TcpListen { .. }, None) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the flight controller link cannot be a tcp-listen endpoint",
+        )),
+        (_, None) => spawn(endpoint, None, link, events, out_queue).await,
+    }
+}
+
+async fn spawn(
+    endpoint: &Endpoint,
+    pinned: Option<SocketAddr>,
     link: LinkId,
     events: EventTx,
     out_queue: usize,
@@ -298,7 +382,11 @@ pub async fn spawn_link(
         Endpoint::UdpBind { addr } => {
             let socket = UdpSocket::bind(addr.as_str()).await?;
             local_addr = Some(socket.local_addr()?);
-            tokio::spawn(udp_task(socket, None, link, events, out_rx));
+            let peers = match pinned {
+                Some(rule) => UdpPeers::Pinned(rule),
+                None => UdpPeers::Many,
+            };
+            tokio::spawn(udp_task(socket, peers, link, events, out_rx));
         }
         Endpoint::UdpOut { addr } => {
             let remote = tokio::net::lookup_host(addr.as_str())
@@ -314,7 +402,13 @@ pub async fn spawn_link(
             };
             let socket = UdpSocket::bind(bind).await?;
             local_addr = Some(socket.local_addr()?);
-            tokio::spawn(udp_task(socket, Some(remote), link, events, out_rx));
+            tokio::spawn(udp_task(
+                socket,
+                UdpPeers::Fixed(remote),
+                link,
+                events,
+                out_rx,
+            ));
         }
     }
     Ok(LinkHandle {
@@ -559,7 +653,7 @@ async fn tcp_listen_task(
 
 async fn udp_task(
     socket: UdpSocket,
-    fixed: Option<SocketAddr>,
+    mode: UdpPeers,
     link: LinkId,
     events: EventTx,
     mut out_rx: OutQueue,
@@ -569,7 +663,7 @@ async fn udp_task(
         last_seen: Instant,
     }
     let mut peers: HashMap<SocketAddr, Peer> = HashMap::new();
-    if let Some(addr) = fixed {
+    if let UdpPeers::Fixed(addr) = mode {
         let id = next_peer();
         peers.insert(
             addr,
@@ -586,6 +680,8 @@ async fn udp_task(
             return;
         }
     }
+    let mut refused: u64 = 0;
+    let mut refused_reported: Option<Instant> = None;
     let mut buf = vec![0u8; 65_536];
     let mut sweep = tokio::time::interval(Duration::from_secs(5));
     loop {
@@ -596,10 +692,30 @@ async fn udp_task(
                     // platforms. It is not fatal for a datagram socket.
                     continue;
                 };
-                if fixed.is_some_and(|f| f != from) {
+                let now = Instant::now();
+                let accepted = match mode {
+                    UdpPeers::Many => true,
+                    UdpPeers::Fixed(f) => f == from,
+                    // One peer only: it must match the configured address,
+                    // and once a sender is pinned nobody else is accepted,
+                    // not even another port on the same address.
+                    UdpPeers::Pinned(rule) => {
+                        peer_matches(rule, from) && (peers.is_empty() || peers.contains_key(&from))
+                    }
+                };
+                if !accepted {
+                    refused += 1;
+                    let due = refused_reported
+                        .is_none_or(|t| now.duration_since(t) >= REFUSED_REPORT_INTERVAL);
+                    if due {
+                        refused_reported = Some(now);
+                        let ev = LinkEvent::Refused { from: from.to_string(), total: refused };
+                        if events.send((link, ev)).await.is_err() {
+                            return;
+                        }
+                    }
                     continue;
                 }
-                let now = Instant::now();
                 let id = match peers.get_mut(&from) {
                     Some(p) => {
                         p.last_seen = now;
@@ -638,6 +754,8 @@ async fn udp_task(
             }
             m = out_rx.recv() => {
                 let Some(out) = m else { return };
+                // A pinned or fixed link holds at most one peer, so frames
+                // for the flight controller are never fanned out.
                 for (addr, p) in peers.iter() {
                     if out.peer.is_none_or(|id| id == p.id) {
                         let _ = socket.send_to(&out.bytes, addr).await;
@@ -645,7 +763,7 @@ async fn udp_task(
                 }
             }
             _ = sweep.tick() => {
-                if fixed.is_some() {
+                if matches!(mode, UdpPeers::Fixed(_)) {
                     continue;
                 }
                 let now = Instant::now();
@@ -1015,9 +1133,16 @@ mod tests {
             .unwrap();
         assert_eq!(&buf[..n], b"ping");
 
-        // A stranger sending to the socket is ignored.
+        // A stranger sending to the socket is refused and reported.
         let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         stranger.send_to(b"spoof", from).await.unwrap();
+        match next_event(&mut erx).await {
+            LinkEvent::Refused { from: f, total } => {
+                assert_eq!(f, stranger.local_addr().unwrap().to_string());
+                assert_eq!(total, 1);
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
         remote.send_to(b"pong", from).await.unwrap();
         assert_eq!(expect_data(&mut erx, peer).await, b"pong");
     }
@@ -1029,5 +1154,147 @@ mod tests {
         let (etx, _erx) = mpsc::channel(4);
         let ep: Endpoint = format!("tcp-listen://{addr}").parse().unwrap();
         assert!(spawn_link(&ep, 0, etx, 4).await.is_err());
+    }
+
+    // ---- MG-1: the flight controller link has exactly one peer ------------------
+
+    async fn expect_refused(rx: &mut mpsc::Receiver<(LinkId, LinkEvent)>, from: SocketAddr) -> u64 {
+        match next_event(rx).await {
+            LinkEvent::Refused { from: f, total } => {
+                assert_eq!(f, from.to_string());
+                total
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+    }
+
+    async fn nothing_received(sock: &UdpSocket) {
+        let mut buf = [0u8; 64];
+        let r = timeout(Duration::from_millis(150), sock.recv_from(&mut buf)).await;
+        assert!(
+            r.is_err(),
+            "received {:?}",
+            r.map(|x| x.map(|(n, _)| buf[..n].to_vec()))
+        );
+    }
+
+    #[tokio::test]
+    async fn mg1_udp_fc_link_accepts_only_the_configured_peer() {
+        let real = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let spoof = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = "udp://127.0.0.1:0".parse().unwrap();
+        let rule = real.local_addr().unwrap();
+        let link = spawn_fc_link(&ep, Some(rule), FC_TEST_LINK, etx, 64)
+            .await
+            .unwrap();
+        let addr = link.local_addr.unwrap();
+
+        // The spoofer speaks first: refused, never becomes a peer.
+        spoof.send_to(b"fake-hb", addr).await.unwrap();
+        assert_eq!(
+            expect_refused(&mut erx, spoof.local_addr().unwrap()).await,
+            1
+        );
+        real.send_to(b"real-hb", addr).await.unwrap();
+        let peer = expect_up(&mut erx).await;
+        assert_eq!(expect_data(&mut erx, peer).await, b"real-hb");
+        // Still refused after the real peer is known. Reports are rate
+        // limited, so this one may or may not produce an event.
+        spoof.send_to(b"fake-hb", addr).await.unwrap();
+        real.send_to(b"real-2", addr).await.unwrap();
+        loop {
+            match next_event(&mut erx).await {
+                LinkEvent::Refused { total, .. } => assert_eq!(total, 2),
+                LinkEvent::Data { peer: p, bytes } => {
+                    assert_eq!((p, bytes.as_slice()), (peer, &b"real-2"[..]));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+
+        // Frames for the flight controller reach the real peer only.
+        link.out.send(out(None, b"to-fc")).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = timeout(T, real.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"to-fc");
+        nothing_received(&spoof).await;
+    }
+
+    #[tokio::test]
+    async fn mg1_udp_fc_link_with_port_zero_pins_the_first_sender() {
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = "udp://127.0.0.1:0".parse().unwrap();
+        let rule: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let link = spawn_fc_link(&ep, Some(rule), FC_TEST_LINK, etx, 64)
+            .await
+            .unwrap();
+        let addr = link.local_addr.unwrap();
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.send_to(b"a1", addr).await.unwrap();
+        let pa = expect_up(&mut erx).await;
+        assert_eq!(expect_data(&mut erx, pa).await, b"a1");
+        // Same address, other port: refused once a sender is pinned.
+        b.send_to(b"b1", addr).await.unwrap();
+        assert_eq!(expect_refused(&mut erx, b.local_addr().unwrap()).await, 1);
+        link.out.send(out(None, b"to-fc")).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = timeout(T, a.recv_from(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"to-fc");
+        nothing_received(&b).await;
+    }
+
+    #[tokio::test]
+    async fn mg1_udp_fc_link_refuses_other_addresses() {
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = "udp://127.0.0.1:0".parse().unwrap();
+        // Only a peer on another address may send.
+        let rule: SocketAddr = "127.0.0.2:0".parse().unwrap();
+        let link = spawn_fc_link(&ep, Some(rule), FC_TEST_LINK, etx, 64)
+            .await
+            .unwrap();
+        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        s.send_to(b"x", link.local_addr.unwrap()).await.unwrap();
+        assert_eq!(expect_refused(&mut erx, s.local_addr().unwrap()).await, 1);
+        link.out.send(out(None, b"to-fc")).await.unwrap();
+        nothing_received(&s).await;
+    }
+
+    #[tokio::test]
+    async fn mg1_fc_link_peer_rules_are_enforced_at_spawn() {
+        let (etx, _erx) = mpsc::channel(4);
+        let udp: Endpoint = "udp://127.0.0.1:0".parse().unwrap();
+        let e = spawn_fc_link(&udp, None, FC_TEST_LINK, etx.clone(), 4)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let tcp: Endpoint = "tcp://127.0.0.1:9".parse().unwrap();
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let e = spawn_fc_link(&tcp, Some(peer), FC_TEST_LINK, etx.clone(), 4)
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        let listen: Endpoint = "tcp-listen://127.0.0.1:0".parse().unwrap();
+        assert!(spawn_fc_link(&listen, None, FC_TEST_LINK, etx, 4)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn mg1_peer_matching_rules() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        assert!(peer_matches(a("127.0.0.1:5760"), a("127.0.0.1:5760")));
+        assert!(!peer_matches(a("127.0.0.1:5760"), a("127.0.0.1:5761")));
+        assert!(peer_matches(a("127.0.0.1:0"), a("127.0.0.1:40000")));
+        assert!(!peer_matches(a("127.0.0.1:0"), a("127.0.0.2:40000")));
+        // A dual-stack socket reports IPv4 sources as IPv4-mapped IPv6.
+        assert!(peer_matches(
+            a("127.0.0.1:5760"),
+            a("[::ffff:127.0.0.1]:5760")
+        ));
+        assert!(peer_matches(a("[::1]:0"), a("[::1]:1234")));
+        assert!(!peer_matches(a("[::1]:0"), a("127.0.0.1:1234")));
     }
 }

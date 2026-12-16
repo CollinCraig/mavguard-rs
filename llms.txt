@@ -45,5 +45,6 @@ are pending.
 - src/mavlink_v2.rs decodes frames. src/guard.rs connects the codec, supervisor, policy and audit log.
 - src/policy.rs evaluates commands and setpoints. src/supervisor.rs tracks control authority.
 - tests/loopback.rs exercises the daemon over sockets. tests/sitl_live.rs drives ArduCopter SITL.
+- tests/security_regressions.rs holds one regression test per finding of the 2026-12-15 security audit.
 - README.md documents the command limits, hardware setup and recorded SITL results.
 - LICENSE contains the MIT license.

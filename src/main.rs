@@ -97,6 +97,9 @@ fn print_summary(cfg: &Config) {
     let s = &cfg.guard.supervisor;
     println!("configuration OK");
     println!("  fc link            {}", cfg.fc);
+    if let Some(peer) = cfg.fc_peer {
+        println!("  fc peer            {peer} (all other senders refused)");
+    }
     for ep in &cfg.companions {
         println!("  companion link     {ep}");
     }

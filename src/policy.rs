@@ -24,6 +24,11 @@ use crate::messages::{
 /// Earth radius used for the local tangent plane (matches ArduPilot).
 pub const EARTH_RADIUS_M: f64 = 6_378_100.0;
 
+/// Largest valid latitude magnitude in MAVLink `degE7` units (90 degrees).
+const MAX_LAT_E7: u32 = 900_000_000;
+/// Largest valid longitude magnitude in MAVLink `degE7` units (180 degrees).
+const MAX_LON_E7: u32 = 1_800_000_000;
+
 /// MAV_CMD ids referenced by the policy.
 pub mod cmd {
     /// MAV_CMD_NAV_RETURN_TO_LAUNCH
@@ -187,32 +192,153 @@ pub const BLOCKED_COMMANDS: &[(u16, &str)] = &[
 ];
 
 /// Message ids that may never be placed on the companion passthrough list.
-/// Each one is an alternate control or configuration path that would bypass
-/// the inspected setpoint and command messages.
+/// Each one is an alternate control, configuration or sensor-input path that
+/// would bypass the inspected setpoint and command messages. Listing one in
+/// `passthrough_msg_ids` is a startup error, and the engine refuses to pass
+/// them even when built from a configuration that skipped validation.
+///
+/// Every id in the dialect table was reviewed against this list. A test pins
+/// the table size so that regenerating the table forces another review.
 pub const NEVER_PASSTHROUGH: &[(u32, &str)] = &[
+    // Mode, operator and clock.
+    (2, "SYSTEM_TIME"),
+    (5, "CHANGE_OPERATOR_CONTROL"),
     (11, "SET_MODE"),
+    // Parameters and calibration.
     (23, "PARAM_SET"),
+    (50, "PARAM_MAP_RC"),
+    (151, "SET_MAG_OFFSETS"),
+    (323, "PARAM_EXT_SET"),
+    // Mission, fence and rally writes.
+    (38, "MISSION_WRITE_PARTIAL_LIST"),
     (39, "MISSION_ITEM"),
+    (41, "MISSION_SET_CURRENT"),
+    (44, "MISSION_COUNT"),
+    (45, "MISSION_CLEAR_ALL"),
+    (54, "SAFETY_SET_ALLOWED_AREA"),
+    (73, "MISSION_ITEM_INT"),
+    (160, "FENCE_POINT"),
+    (175, "RALLY_POINT"),
+    // Home and EKF origin.
     (48, "SET_GPS_GLOBAL_ORIGIN"),
-    // Legacy stream control: it can stop the position and heartbeat streams
-    // the supervisor depends on, bypassing the protected-stream check that
-    // guards SET_MESSAGE_INTERVAL.
+    (243, "SET_HOME_POSITION"),
+    // Stream control. REQUEST_DATA_STREAM can stop the position and heartbeat
+    // streams the supervisor depends on, bypassing the protected-stream check
+    // that guards SET_MESSAGE_INTERVAL. RADIO and RADIO_STATUS make ArduPilot
+    // slow the streams on the link they arrive on, which is this one.
     (66, "REQUEST_DATA_STREAM"),
+    (109, "RADIO_STATUS"),
+    (166, "RADIO"),
+    // Direct flight control.
     (69, "MANUAL_CONTROL"),
     (70, "RC_CHANNELS_OVERRIDE"),
-    (73, "MISSION_ITEM_INT"),
     (75, "COMMAND_INT"),
     (76, "COMMAND_LONG"),
+    (81, "MANUAL_SETPOINT"),
     (82, "SET_ATTITUDE_TARGET"),
     (84, "SET_POSITION_TARGET_LOCAL_NED"),
     (86, "SET_POSITION_TARGET_GLOBAL_INT"),
+    (144, "FOLLOW_TARGET"),
+    (332, "TRAJECTORY_REPRESENTATION_WAYPOINTS"),
+    (333, "TRAJECTORY_REPRESENTATION_BEZIER"),
+    (42001, "ICAROUS_KINEMATIC_BANDS"),
+    (50001, "CUBEPILOT_RAW_RC"),
+    // Actuators, gimbal, camera trigger, lights and buzzer.
+    (139, "SET_ACTUATOR_CONTROL_TARGET"),
+    (154, "DIGICAM_CONFIGURE"),
+    (155, "DIGICAM_CONTROL"),
+    (156, "MOUNT_CONFIGURE"),
+    (157, "MOUNT_CONTROL"),
+    (186, "LED_CONTROL"),
+    (201, "GIMBAL_CONTROL"),
+    (218, "GOPRO_SET_REQUEST"),
+    (258, "PLAY_TUNE"),
+    (282, "GIMBAL_MANAGER_SET_ATTITUDE"),
+    (284, "GIMBAL_DEVICE_SET_ATTITUDE"),
+    (287, "GIMBAL_MANAGER_SET_PITCHYAW"),
+    (288, "GIMBAL_MANAGER_SET_MANUAL_CONTROL"),
+    // Position, velocity and attitude injected into the estimator, or the
+    // position of a target the autopilot follows.
+    (33, "GLOBAL_POSITION_INT"),
+    (101, "GLOBAL_VISION_POSITION_ESTIMATE"),
+    (102, "VISION_POSITION_ESTIMATE"),
+    (103, "VISION_SPEED_ESTIMATE"),
+    (104, "VICON_POSITION_ESTIMATE"),
+    (138, "ATT_POS_MOCAP"),
+    (296, "GLOBAL_POSITION_SENSOR"),
+    (331, "ODOMETRY"),
+    (9000, "WHEEL_DISTANCE"),
+    (11011, "VISION_POSITION_DELTA"),
+    // GNSS injection.
+    (113, "HIL_GPS"),
+    (123, "GPS_INJECT_DATA"),
+    (232, "GPS_INPUT"),
+    (233, "GPS_RTCM_DATA"),
+    // Other sensor inputs: flow, range, obstacles, landing target, terrain,
+    // airspeed, engine and rotor speed.
+    (100, "OPTICAL_FLOW"),
+    (106, "OPTICAL_FLOW_RAD"),
+    (132, "DISTANCE_SENSOR"),
+    (134, "TERRAIN_DATA"),
+    (149, "LANDING_TARGET"),
+    (225, "EFI_STATUS"),
+    (295, "AIRSPEED"),
+    (330, "OBSTACLE_DISTANCE"),
+    (339, "RAW_RPM"),
+    (10151, "LOWEHEISER_GOV_EFI"),
+    (11037, "OBSTACLE_DISTANCE_3D"),
+    // Hardware-in-the-loop state, sensors and controls.
+    (90, "HIL_STATE"),
+    (91, "HIL_CONTROLS"),
+    (92, "HIL_RC_INPUTS_RAW"),
+    (93, "HIL_ACTUATOR_CONTROLS"),
+    (107, "HIL_SENSOR"),
+    (114, "HIL_OPTICAL_FLOW"),
+    (115, "HIL_STATE_QUATERNION"),
+    // Traffic and collision avoidance inputs, which can trigger avoidance
+    // maneuvers or failsafes.
+    (246, "ADSB_VEHICLE"),
+    (301, "AIS_VESSEL"),
+    (340, "UTM_GLOBAL_POSITION"),
+    (10001, "UAVIONIX_ADSB_OUT_CFG"),
+    (10003, "UAVIONIX_ADSB_TRANSCEIVER_HEALTH_REPORT"),
+    (10004, "UAVIONIX_ADSB_OUT_CFG_REGISTRATION"),
+    (10005, "UAVIONIX_ADSB_OUT_CFG_FLIGHTID"),
+    (10007, "UAVIONIX_ADSB_OUT_CONTROL"),
+    // Remote ID: identity, operator location and the arming status that
+    // feeds the autopilot's pre-arm checks.
+    (12900, "OPEN_DRONE_ID_BASIC_ID"),
+    (12901, "OPEN_DRONE_ID_LOCATION"),
+    (12902, "OPEN_DRONE_ID_AUTHENTICATION"),
+    (12903, "OPEN_DRONE_ID_SELF_ID"),
+    (12904, "OPEN_DRONE_ID_SYSTEM"),
+    (12905, "OPEN_DRONE_ID_OPERATOR_ID"),
+    (12915, "OPEN_DRONE_ID_MESSAGE_PACK"),
+    (12918, "OPEN_DRONE_ID_ARM_STATUS"),
+    (12919, "OPEN_DRONE_ID_SYSTEM_UPDATE"),
+    // Files, logs, consoles, buses, raw payloads, signing, firmware and
+    // device configuration.
     (110, "FILE_TRANSFER_PROTOCOL"),
+    (121, "LOG_ERASE"),
     (126, "SERIAL_CONTROL"),
-    (243, "SET_HOME_POSITION"),
+    (248, "V2_EXTENSION"),
     (256, "SETUP_SIGNING"),
-    (323, "PARAM_EXT_SET"),
+    (299, "WIFI_CONFIG_AP"),
+    (385, "TUNNEL"),
+    (386, "CAN_FRAME"),
+    (387, "CANFD_FRAME"),
+    (388, "CAN_FILTER_MODIFY"),
+    (11000, "DEVICE_OP_READ"),
     (11002, "DEVICE_OP_WRITE"),
+    (11004, "SECURE_COMMAND"),
+    (11033, "OSD_PARAM_CONFIG"),
+    (50004, "CUBEPILOT_FIRMWARE_UPDATE_START"),
 ];
+
+/// True when the message id may never be passed through uninspected.
+pub fn is_never_passthrough(msgid: u32) -> bool {
+    NEVER_PASSTHROUGH.iter().any(|(id, _)| *id == msgid)
+}
 
 /// Telemetry streams the supervisor depends on. A companion may not slow
 /// these below [`PROTECTED_STREAM_MAX_INTERVAL_US`] or switch them off.
@@ -536,7 +662,10 @@ pub fn ne_offset(lat_deg: f64, lon_deg: f64, ref_lat_deg: f64, ref_lon_deg: f64)
 ///
 /// Inside the circle the vector is scaled down, which keeps its direction.
 /// On or outside the circle only the component pointing straight back at the
-/// center survives.
+/// center survives, and its speed is capped at `(d + radius) / horizon`, the
+/// speed that ends the horizon on the far edge of the circle. Without that cap
+/// a fast inbound setpoint near a small fence would carry the vehicle through
+/// the cylinder and out the other side.
 pub fn fence_velocity(
     p: (f64, f64),
     v: (f64, f64),
@@ -559,6 +688,8 @@ pub fn fence_velocity(
         let r_hat = (p.0 / d, p.1 / d);
         let radial = v.0 * r_hat.0 + v.1 * r_hat.1;
         if radial < 0.0 {
+            // Inbound. Never faster than the speed that stops at the far edge.
+            let radial = radial.max(-(d + radius) / horizon);
             return Some((r_hat.0 * radial, r_hat.1 * radial));
         }
         return Some((0.0, 0.0));
@@ -629,7 +760,12 @@ impl PolicyEngine {
     /// Returns the home position when this fix was latched as the fallback
     /// home (no HOME_POSITION has been seen yet).
     pub fn on_global_position(&mut self, g: &GlobalPositionInt, now_ms: u64) -> Option<Home> {
-        if (g.lat == 0 && g.lon == 0) || g.lat.abs() > 900_000_000 || g.lon.abs() > 1_800_000_000 {
+        // unsigned_abs: i32::MIN has no positive i32 counterpart, and abs()
+        // on it panics with overflow checks on and wraps negative without.
+        if (g.lat == 0 && g.lon == 0)
+            || g.lat.unsigned_abs() > MAX_LAT_E7
+            || g.lon.unsigned_abs() > MAX_LON_E7
+        {
             return None;
         }
         let fix = GlobalFix {
@@ -681,8 +817,8 @@ impl PolicyEngine {
     /// replaces any fallback. Returns the new home when it changed.
     pub fn on_home_position(&mut self, h: &HomePosition) -> Option<Home> {
         if (h.latitude == 0 && h.longitude == 0)
-            || h.latitude.abs() > 900_000_000
-            || h.longitude.abs() > 1_800_000_000
+            || h.latitude.unsigned_abs() > MAX_LAT_E7
+            || h.longitude.unsigned_abs() > MAX_LON_E7
         {
             return None;
         }
@@ -721,8 +857,10 @@ impl PolicyEngine {
     }
 
     /// True when a companion message id is forwarded without inspection.
+    /// Ids on [`NEVER_PASSTHROUGH`] are refused even if a configuration that
+    /// skipped validation lists them.
     pub fn message_passthrough(&self, msgid: u32) -> bool {
-        self.cfg.commands.passthrough_msg_ids.contains(&msgid)
+        self.cfg.commands.passthrough_msg_ids.contains(&msgid) && !is_never_passthrough(msgid)
     }
 
     /// Judge SET_POSITION_TARGET_LOCAL_NED.
@@ -917,7 +1055,7 @@ impl PolicyEngine {
             let Some(home) = self.home else {
                 return deny("home_unknown", "home position has not been established");
             };
-            if sp.lat_int.abs() > 900_000_000 || sp.lon_int.abs() > 1_800_000_000 {
+            if sp.lat_int.unsigned_abs() > MAX_LAT_E7 || sp.lon_int.unsigned_abs() > MAX_LON_E7 {
                 return deny(
                     "invalid_coordinates",
                     format!("lat_int {} lon_int {}", sp.lat_int, sp.lon_int),
@@ -1221,7 +1359,11 @@ impl PolicyEngine {
                     );
                 }
                 let max_deg_s = lim.max_yaw_rate_rad_s.to_degrees();
-                if p[1] as f64 > max_deg_s {
+                // A rate of 0 does not mean "do not turn": ArduCopter reads it
+                // as "use the default slew rate" (ATC_SLEW_YAW), which is
+                // normally far above a tight configured limit. Treat it as a
+                // request for the fastest permitted rate.
+                if p[1] == 0.0 || p[1] as f64 > max_deg_s {
                     let mut out = p;
                     out[1] = max_deg_s as f32;
                     return CommandVerdict::Clamped(
@@ -2498,5 +2640,154 @@ pub(crate) mod tests {
         for id in [11u32, 39, 69, 70, 73, 82, 110, 126] {
             assert!(!e.message_passthrough(id), "msg {id}");
         }
+    }
+
+    // ---- Mythos audit regressions ------------------------------------------
+
+    /// MG-3: on or outside the fence, the inbound speed used to be passed in
+    /// full, so one setpoint could carry the vehicle through a small fence
+    /// and out the far side within the horizon.
+    #[test]
+    fn mg3_inbound_velocity_outside_the_fence_stops_at_the_far_edge() {
+        // 10 m out on a 10 m fence, 10 m/s straight in, 3 s horizon: used to
+        // return the full -10 m/s and end 20 m out on the far side.
+        let (vn, ve) = fence_velocity((10.0, 0.0), (-10.0, 0.0), 10.0, 3.0).unwrap();
+        assert!((vn + 20.0 / 3.0).abs() < 1e-9, "{vn}");
+        assert!(ve.abs() < 1e-12);
+        let end = 10.0 + vn * 3.0;
+        assert!(end >= -10.0 - 1e-9, "ends {end} m, past the far edge");
+        // Oblique and outside: radial component only, still capped.
+        let (vn, ve) = fence_velocity((0.0, 12.0), (3.0, -50.0), 10.0, 1.0).unwrap();
+        assert!(vn.abs() < 1e-9 && (ve + 22.0).abs() < 1e-9, "{vn} {ve}");
+        // A slow inbound velocity that ends inside is untouched, as before.
+        assert_eq!(fence_velocity((10.5, 0.0), (-2.0, 0.0), 10.0, 3.0), None);
+        // Property: whatever the inbound velocity, the horizon never ends
+        // outside the circle.
+        for (px, vx) in [(10.0, -100.0), (15.0, -9.0), (10.0, -6.67), (30.0, -1000.0)] {
+            let r = 10.0;
+            let t = 3.0;
+            let v = fence_velocity((px, 0.0), (vx, 0.0), r, t).map_or(vx, |(n, _)| n);
+            let end = px + v * t;
+            assert!(end.abs() <= r.max(px) + 1e-9, "p={px} v={vx}: ends {end}");
+            assert!(end >= -r - 1e-9, "p={px} v={vx}: ends {end}");
+        }
+    }
+
+    #[test]
+    fn mg3_engine_clamps_an_inbound_setpoint_from_outside_a_small_fence() {
+        let mut cfg = test_config();
+        cfg.limits.max_radius_m = 10.0;
+        cfg.limits.max_horiz_speed_mps = 10.0;
+        cfg.limits.velocity_horizon_s = 3.0;
+        let mut e = PolicyEngine::new(cfg);
+        e.on_home_position(&home_msg());
+        e.on_global_position(&gpi_at(10.5, 0.0, 10.0, 0), 1000);
+        let mut sp = local(VEL_ONLY, frame::LOCAL_NED);
+        sp.vx = -10.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+        let cap = (10.5 + 10.0) / 3.0;
+        assert!((m.vx as f64 + cap).abs() < 0.02, "{}", m.vx);
+        let fence = c.iter().find(|c| c.limit == "max_radius_m").unwrap();
+        assert!((fence.requested - 10.0).abs() < 1e-6);
+        assert!((fence.applied - cap).abs() < 0.02);
+    }
+
+    /// MG-5: rate 0 means "use the autopilot's default slew" to ArduCopter,
+    /// not "do not turn", and used to skip the yaw-rate limit.
+    #[test]
+    fn mg5_condition_yaw_rate_zero_is_held_to_the_yaw_limit() {
+        let mut cfg = test_config();
+        cfg.limits.max_yaw_rate_rad_s = 0.2;
+        let e = PolicyEngine::new(cfg);
+        let p = [180.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        match e.evaluate_command(&req(cmd::CONDITION_YAW, p), 0) {
+            CommandVerdict::Clamped(out, c) => {
+                assert!((out[1] as f64 - 0.2f64.to_degrees()).abs() < 1e-3);
+                assert_eq!(out[0], 180.0);
+                assert_eq!(c[0].limit, "max_yaw_rate_rad_s");
+                assert_eq!(c[0].requested, 0.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        // Negative and non-finite rates stay refused.
+        for bad in [-1.0, f32::NAN, f32::INFINITY] {
+            let p = [90.0, bad, 1.0, 0.0, 0.0, 0.0, 0.0];
+            assert_eq!(
+                cmd_denied(e.evaluate_command(&req(cmd::CONDITION_YAW, p), 0)),
+                "non_finite_value"
+            );
+        }
+    }
+
+    /// MG-6: every id the audit found accepted on the passthrough list is now
+    /// refused, also at runtime when a configuration skipped validation.
+    pub(crate) const MG6_AUDIT_IDS: &[u32] = &[
+        41, 44, 45, 38, 101, 102, 103, 104, 138, 331, 232, 123, 233, 113, 132, 330, 100, 139, 121,
+        160, 175, 386, 387, 11004, 11000, 246, 144, 50, 54,
+    ];
+
+    #[test]
+    fn mg6_audit_ids_are_never_passed_through() {
+        for id in MG6_AUDIT_IDS {
+            assert!(is_never_passthrough(*id), "msg {id} ({})", msg_name(*id));
+        }
+        let mut cfg = test_config();
+        cfg.commands.passthrough_msg_ids = MG6_AUDIT_IDS.to_vec();
+        cfg.commands.passthrough_msg_ids.push(21);
+        let e = PolicyEngine::new(cfg);
+        for id in MG6_AUDIT_IDS {
+            assert!(!e.message_passthrough(*id), "msg {id}");
+        }
+        assert!(e.message_passthrough(21));
+    }
+
+    #[test]
+    fn mg6_never_passthrough_is_reviewed_against_the_whole_table() {
+        // Regenerating the dialect table adds messages that nobody has
+        // classified yet. Review NEVER_PASSTHROUGH, then update this count.
+        assert_eq!(crate::crc_extra::MSG_TABLE.len(), 301);
+        let mut ids: Vec<u32> = NEVER_PASSTHROUGH.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        let n = ids.len();
+        ids.dedup();
+        assert_eq!(ids.len(), n, "duplicate entries");
+        // The documented default stays usable.
+        for id in DEFAULT_PASSTHROUGH {
+            assert!(!is_never_passthrough(*id), "default passthrough {id}");
+        }
+    }
+
+    /// MG-7: i32::MIN has no positive i32, so abs() panicked with overflow
+    /// checks on and wrapped negative (skipping the range check) without.
+    #[test]
+    fn mg7_lat_lon_i32_min_is_out_of_range_without_overflow() {
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        for (lat, lon) in [
+            (i32::MIN, HOME_LON),
+            (HOME_LAT, i32::MIN),
+            (i32::MIN, i32::MIN),
+        ] {
+            let mut sp = global(POS_ONLY, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, 10.0);
+            sp.lat_int = lat;
+            sp.lon_int = lon;
+            assert_eq!(
+                denied(e.evaluate_global_setpoint(&sp, 1000)),
+                "invalid_coordinates",
+                "{lat} {lon}"
+            );
+        }
+        // The same values from the autopilot are ignored, not latched.
+        let mut e = PolicyEngine::new(test_config());
+        let mut g = gpi_at(0.0, 0.0, 10.0, 0);
+        g.lat = i32::MIN;
+        assert!(e.on_global_position(&g, 0).is_none());
+        assert!(e.global_fix().is_none());
+        let h = HomePosition {
+            latitude: HOME_LAT,
+            longitude: i32::MIN,
+            altitude: 0,
+        };
+        assert!(e.on_home_position(&h).is_none());
+        assert!(e.home().is_none());
     }
 }

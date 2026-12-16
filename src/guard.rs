@@ -21,7 +21,7 @@ use crate::messages::{
     id, mav_result, severity, type_mask, CommandAck, CommandInt, CommandLong, GlobalPositionInt,
     Heartbeat, HomePosition, LocalPositionNed, ParamSet, SetPositionTargetGlobalInt,
     SetPositionTargetLocalNed, StatusText, MAV_AUTOPILOT_INVALID,
-    MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MAV_STATE_ACTIVE, MAV_TYPE_ONBOARD_CONTROLLER,
+    MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MAV_STATE_ACTIVE, MAV_TYPE_GCS, MAV_TYPE_ONBOARD_CONTROLLER,
 };
 use crate::policy::{
     cmd, command_name, Clamp, CommandClass, CommandRequest, CommandVerdict, Deny, Home, HomeSource,
@@ -82,6 +82,14 @@ pub struct GuardConfig {
     pub guard_compid: u8,
     /// Emit a 1 Hz HEARTBEAT carrying the supervisor state.
     pub emit_heartbeat: bool,
+    /// System id of the ground station whose heartbeat the autopilot watches
+    /// for its GCS failsafe (ArduPilot `SYSID_MYGCS`, default 255). Companion
+    /// heartbeats from this system id are never forwarded to the autopilot.
+    pub gcs_sysid: u8,
+    /// Accept setpoints, commands and PARAM_SET addressed to component 0
+    /// (every component) of the vehicle system. The target system must be
+    /// the vehicle in every case.
+    pub allow_broadcast_component: bool,
     /// Ask the autopilot for the telemetry the guard depends on.
     pub request_streams: bool,
     /// Requested rate of GLOBAL_POSITION_INT and LOCAL_POSITION_NED, Hz.
@@ -152,6 +160,7 @@ pub struct Guard {
     telemetry_was_fresh: bool,
     param_keys: Vec<u32>,
     param_keys_since_ms: u64,
+    withheld_heartbeats: Vec<(u8, u8)>,
 }
 
 const STREAM_REFRESH_MS: u64 = 10_000;
@@ -179,6 +188,9 @@ const CLASS_PARAM_OVERFLOW: u32 = u32::MAX - 2;
 /// within one coalescing window. Far more than a tool that was refused a few
 /// writes needs, and a hard bound on what a sweep over names can cost.
 const PARAM_KEYS_PER_WINDOW: usize = 16;
+/// Companion identities whose withheld heartbeat gets its own audit record.
+/// Bounds what a sweep over identities can cost.
+const WITHHELD_HEARTBEAT_IDENTITIES: usize = 16;
 
 impl Guard {
     /// Create the core. `now_ms` is the monotonic start time.
@@ -204,6 +216,7 @@ impl Guard {
             telemetry_was_fresh: false,
             param_keys: Vec::new(),
             param_keys_since_ms: now_ms,
+            withheld_heartbeats: Vec::new(),
         }
     }
 
@@ -554,6 +567,73 @@ impl Guard {
         }
     }
 
+    /// True when a companion request is addressed to the vehicle: the
+    /// vehicle's system id, and its component id (or component 0 when
+    /// `allow_broadcast_component` is set). The policy reasons about this one
+    /// vehicle's state, so a frame for any other system or component, or a
+    /// system-wide broadcast, must not be judged by it and forwarded.
+    fn addressed_to_vehicle(&self, target: (u8, u8)) -> bool {
+        let sup = &self.cfg.supervisor;
+        target.0 == sup.vehicle_sysid
+            && (target.1 == sup.vehicle_compid
+                || (target.1 == 0 && self.cfg.allow_broadcast_component))
+    }
+
+    fn wrong_target_detail(&self, target: (u8, u8)) -> String {
+        format!(
+            "addressed to system {} component {}, the vehicle is system {} component {}",
+            target.0,
+            target.1,
+            self.cfg.supervisor.vehicle_sysid,
+            self.cfg.supervisor.vehicle_compid
+        )
+    }
+
+    /// Why a companion HEARTBEAT must not reach the autopilot, if it must not.
+    /// The autopilot suppresses its GCS failsafe for heartbeats from its
+    /// ground station's system id, so a companion must never be able to
+    /// present itself as that ground station.
+    fn heartbeat_withheld(&self, frame: &Frame) -> Option<&'static str> {
+        let sup = &self.cfg.supervisor;
+        if sup.companion_sysid.is_some_and(|s| s != frame.sysid)
+            || sup.companion_compid.is_some_and(|c| c != frame.compid)
+        {
+            return Some("companion_identity_mismatch");
+        }
+        if frame.sysid == self.cfg.gcs_sysid {
+            return Some("gcs_system_id");
+        }
+        if Heartbeat::decode(&frame.payload_padded()).mav_type == MAV_TYPE_GCS {
+            return Some("gcs_mav_type");
+        }
+        None
+    }
+
+    /// Audit a withheld companion heartbeat once per identity.
+    fn audit_withheld_heartbeat(&mut self, frame: &Frame, cause: &'static str, now_ms: u64) {
+        let identity = (frame.sysid, frame.compid);
+        if self.withheld_heartbeats.contains(&identity)
+            || self.withheld_heartbeats.len() >= WITHHELD_HEARTBEAT_IDENTITIES
+        {
+            return;
+        }
+        self.withheld_heartbeats.push(identity);
+        crate::log::warn(&format!(
+            "companion heartbeat from {}/{} is not forwarded to the autopilot ({cause})",
+            frame.sysid, frame.compid
+        ));
+        self.system_event(
+            now_ms,
+            "companion_heartbeat_withheld",
+            json!({
+                "src_sys": frame.sysid,
+                "src_comp": frame.compid,
+                "cause": cause,
+                "gcs_sysid": self.cfg.gcs_sysid,
+            }),
+        );
+    }
+
     // ---- flight controller side -------------------------------------------
 
     /// Handle one frame received from the flight controller.
@@ -689,10 +769,16 @@ impl Guard {
         }
         match frame.msgid {
             id::HEARTBEAT => {
+                // Liveness for the watchdog and forwarding to the autopilot
+                // are separate decisions: a withheld heartbeat still proves
+                // the companion is alive.
                 let actions =
                     self.supervisor
                         .on_companion_heartbeat(frame.sysid, frame.compid, now_ms);
-                out.push(Output::ToFc(frame.raw));
+                match self.heartbeat_withheld(&frame) {
+                    None => out.push(Output::ToFc(frame.raw)),
+                    Some(cause) => self.audit_withheld_heartbeat(&frame, cause, now_ms),
+                }
                 self.apply_actions(actions, now_ms, out);
             }
             id::SET_POSITION_TARGET_LOCAL_NED => self.on_local_setpoint(frame, now_ms, out),
@@ -716,6 +802,12 @@ impl Guard {
 
     fn on_local_setpoint(&mut self, frame: Frame, now_ms: u64, out: &mut Vec<Output>) {
         let sp = SetPositionTargetLocalNed::decode(&frame.payload_padded());
+        let target = (sp.target_system, sp.target_component);
+        if !self.addressed_to_vehicle(target) {
+            let detail = self.wrong_target_detail(target);
+            self.deny_silent(&frame, "wrong_target", &detail, now_ms);
+            return;
+        }
         if let Err(code) = self.supervisor.gate_control(now_ms) {
             self.deny_silent(
                 &frame,
@@ -745,6 +837,12 @@ impl Guard {
 
     fn on_global_setpoint(&mut self, frame: Frame, now_ms: u64, out: &mut Vec<Output>) {
         let sp = SetPositionTargetGlobalInt::decode(&frame.payload_padded());
+        let target = (sp.target_system, sp.target_component);
+        if !self.addressed_to_vehicle(target) {
+            let detail = self.wrong_target_detail(target);
+            self.deny_silent(&frame, "wrong_target", &detail, now_ms);
+            return;
+        }
         if let Err(code) = self.supervisor.gate_control(now_ms) {
             self.deny_silent(
                 &frame,
@@ -813,6 +911,20 @@ impl Guard {
                 return;
             }
         };
+        if !self.addressed_to_vehicle(target) {
+            let detail = self.wrong_target_detail(target);
+            self.deny_command(
+                peer,
+                &frame,
+                command,
+                target,
+                "wrong_target",
+                &detail,
+                now_ms,
+                out,
+            );
+            return;
+        }
         if class == CommandClass::Control {
             if let Err(code) = self.supervisor.gate_control(now_ms) {
                 self.deny_command(
@@ -896,12 +1008,26 @@ impl Guard {
     fn on_param_set(&mut self, peer: PeerId, frame: Frame, now_ms: u64, out: &mut Vec<Output>) {
         let ps = ParamSet::decode(&frame.payload_padded());
         let name = ps.name();
-        let verdict = self.policy.evaluate_param_set(&name).and_then(|()| {
-            self.supervisor.gate_control(now_ms).map_err(|code| Deny {
-                code,
-                detail: "companion has no control authority".into(),
+        let target = (ps.target_system, ps.target_component);
+        let verdict = self
+            .policy
+            .evaluate_param_set(&name)
+            .and_then(|()| {
+                if self.addressed_to_vehicle(target) {
+                    Ok(())
+                } else {
+                    Err(Deny {
+                        code: "wrong_target",
+                        detail: self.wrong_target_detail(target),
+                    })
+                }
             })
-        });
+            .and_then(|()| {
+                self.supervisor.gate_control(now_ms).map_err(|code| Deny {
+                    code,
+                    detail: "companion has no control authority".into(),
+                })
+            });
         match verdict {
             Ok(()) => {
                 self.stats.allowed += 1;
@@ -1014,7 +1140,24 @@ impl Guard {
                 }
                 // ArduPilot moves home to the arming location.
                 self.next_home_request_ms = now_ms;
-                self.system_event(now_ms, "vehicle_armed", Value::Null);
+                self.system_event(
+                    now_ms,
+                    "vehicle_armed",
+                    json!({"transition_observed": true}),
+                );
+            }
+            SupEvent::ArmedUnobserved => {
+                // The arming itself was not seen (first heartbeat, or the
+                // first after a heartbeat gap), so the vehicle may already be
+                // flying. Latching the fallback home here would move the
+                // fence center to wherever the vehicle happens to be. Keep
+                // the current home and ask the autopilot for its own.
+                self.next_home_request_ms = now_ms;
+                self.system_event(
+                    now_ms,
+                    "vehicle_armed",
+                    json!({"transition_observed": false}),
+                );
             }
             SupEvent::Disarmed => self.system_event(now_ms, "vehicle_disarmed", Value::Null),
             SupEvent::PilotOverride {
@@ -1236,6 +1379,8 @@ pub(crate) mod tests {
             guard_sysid: 1,
             guard_compid: 194,
             emit_heartbeat: false,
+            gcs_sysid: 255,
+            allow_broadcast_component: false,
             request_streams: false,
             position_rate_hz: 10.0,
             heartbeat_rate_hz: 5.0,
@@ -1301,10 +1446,14 @@ pub(crate) mod tests {
         }
 
         fn companion(&mut self, msgid: u32, payload: &[u8]) -> Vec<Output> {
+            self.companion_from(COMP, msgid, payload)
+        }
+
+        fn companion_from(&mut self, from: (u8, u8), msgid: u32, payload: &[u8]) -> Vec<Output> {
             let mut out = Vec::new();
             self.guard.on_companion_frame(
                 PEER,
-                frame(COMP.0, COMP.1, 42, msgid, payload),
+                frame(from.0, from.1, 42, msgid, payload),
                 self.now,
                 &mut out,
             );
@@ -1880,7 +2029,10 @@ pub(crate) mod tests {
         // PARAM_REQUEST_LIST.
         let out = r.companion(21, &[1, 1]);
         assert_eq!(to_fc(&out).len(), 1);
-        let out = r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        // A heartbeat from a companion identity that is not the ground
+        // station's. (The rig's own companion uses system id 255, which is
+        // the ground station's and is withheld; see the MG-4 tests.)
+        let out = r.companion_from((42, 190), id::HEARTBEAT, &hb(0, false).encode());
         assert_eq!(to_fc(&out).len(), 1);
     }
 
@@ -2668,7 +2820,7 @@ pub(crate) mod tests {
             id::SET_POSITION_TARGET_LOCAL_NED,
             &velocity_setpoint(1.0, 0.0, 0.0),
         );
-        out.extend(r.companion(id::HEARTBEAT, &hb(0, false).encode()));
+        out.extend(r.companion_from((42, 190), id::HEARTBEAT, &hb(0, false).encode()));
         out.extend(r.companion(21, &[1, 1]));
         out.extend(r.companion(id::COMMAND_LONG, &command_long(21, [0.0; 7])));
         assert_eq!(to_fc(&out).len(), 4);
@@ -2828,5 +2980,336 @@ pub(crate) mod tests {
         assert_eq!(copter_mode_name(2), "ALT_HOLD");
         assert_eq!(copter_mode_name(17), "BRAKE");
         assert_eq!(copter_mode_name(99), "UNKNOWN");
+    }
+
+    // ---- MG-2: target system and component -----------------------------------
+
+    fn local_setpoint_to(target: (u8, u8)) -> [u8; SetPositionTargetLocalNed::LEN] {
+        let mut sp = SetPositionTargetLocalNed::decode(&{
+            let mut b = [0u8; 255];
+            b[..SetPositionTargetLocalNed::LEN].copy_from_slice(&velocity_setpoint(1.0, 0.0, 0.0));
+            b
+        });
+        sp.target_system = target.0;
+        sp.target_component = target.1;
+        sp.encode()
+    }
+
+    #[test]
+    fn mg2_setpoints_for_another_system_or_component_are_dropped() {
+        let mut r = Rig::flying();
+        for target in [(9, 1), (1, 154), (0, 0), (1, 0), (0, 1)] {
+            let out = r.companion(
+                id::SET_POSITION_TARGET_LOCAL_NED,
+                &local_setpoint_to(target),
+            );
+            assert!(to_fc(&out).is_empty(), "{target:?} forwarded");
+            assert_eq!(r.last_event().reason, "wrong_target", "{target:?}");
+        }
+        let g = SetPositionTargetGlobalInt {
+            time_boot_ms: 0,
+            lat_int: HOME_LAT,
+            lon_int: HOME_LON,
+            alt: 10.0,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+            afx: 0.0,
+            afy: 0.0,
+            afz: 0.0,
+            yaw: 0.0,
+            yaw_rate: 0.0,
+            type_mask: 0x0DF8,
+            target_system: 9,
+            target_component: 1,
+            coordinate_frame: crate::messages::frame::GLOBAL_RELATIVE_ALT_INT,
+        };
+        let out = r.companion(id::SET_POSITION_TARGET_GLOBAL_INT, &g.encode());
+        assert!(to_fc(&out).is_empty());
+        assert_eq!(r.last_event().reason, "wrong_target");
+        // Addressed to the vehicle: forwarded as before.
+        let out = r.companion(
+            id::SET_POSITION_TARGET_LOCAL_NED,
+            &local_setpoint_to((1, 1)),
+        );
+        assert_eq!(to_fc(&out).len(), 1);
+    }
+
+    /// A COMMAND_ACK(DENIED) for `command` went back to the companion. The
+    /// acknowledgement speaks for whichever component the command addressed.
+    fn expect_denied(out: &[Output], command: u16) {
+        let acks: Vec<CommandAck> = to_companion(out)
+            .into_iter()
+            .filter(|(_, f)| f.msgid == id::COMMAND_ACK)
+            .map(|(_, f)| CommandAck::decode(&f.payload_padded()))
+            .collect();
+        assert_eq!(acks.len(), 1, "{acks:?}");
+        assert_eq!(
+            (acks[0].command, acks[0].result),
+            (command, mav_result::DENIED)
+        );
+    }
+
+    #[test]
+    fn mg2_commands_for_another_system_are_denied_with_ack() {
+        let mut r = Rig::flying();
+        for target in [(7, 1), (0, 0), (1, 0), (1, 154)] {
+            let c = CommandLong {
+                params: [0.0; 7],
+                command: cmd::NAV_LAND,
+                target_system: target.0,
+                target_component: target.1,
+                confirmation: 0,
+            };
+            let out = r.companion(id::COMMAND_LONG, &c.encode());
+            assert!(to_fc(&out).is_empty(), "{target:?} forwarded");
+            expect_denied(&out, cmd::NAV_LAND);
+            assert_eq!(r.last_event().reason, "wrong_target", "{target:?}");
+        }
+        let c = CommandInt {
+            params: [0.0; 4],
+            x: 0,
+            y: 0,
+            z: 10.0,
+            command: cmd::NAV_TAKEOFF,
+            target_system: 7,
+            target_component: 1,
+            frame: crate::messages::frame::GLOBAL_RELATIVE_ALT_INT,
+            current: 0,
+            autocontinue: 0,
+        };
+        let out = r.companion(id::COMMAND_INT, &c.encode());
+        assert!(to_fc(&out).is_empty());
+        expect_denied(&out, cmd::NAV_TAKEOFF);
+        // A blocked command keeps its more specific reason.
+        let c = CommandLong {
+            params: [0.0; 7],
+            command: cmd::DO_SET_SERVO,
+            target_system: 7,
+            target_component: 1,
+            confirmation: 0,
+        };
+        r.companion(id::COMMAND_LONG, &c.encode());
+        assert_eq!(r.last_event().reason, "dangerous_command_blocked");
+    }
+
+    #[test]
+    fn mg2_component_broadcast_only_when_configured() {
+        let mut cfg = guard_config();
+        cfg.allow_broadcast_component = true;
+        let mut r = Rig::new(cfg);
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        let out = r.companion(
+            id::SET_POSITION_TARGET_LOCAL_NED,
+            &local_setpoint_to((1, 0)),
+        );
+        assert_eq!(to_fc(&out).len(), 1);
+        // System-wide broadcast stays refused.
+        let out = r.companion(
+            id::SET_POSITION_TARGET_LOCAL_NED,
+            &local_setpoint_to((0, 0)),
+        );
+        assert!(to_fc(&out).is_empty());
+        assert_eq!(r.last_event().reason, "wrong_target");
+    }
+
+    #[test]
+    fn mg2_param_set_for_another_component_is_denied() {
+        let mut cfg = guard_config();
+        cfg.policy.commands.allow_param_set = true;
+        let mut r = Rig::new(cfg);
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        let mut p = ParamSet::decode(&{
+            let mut b = [0u8; 255];
+            b[..ParamSet::LEN].copy_from_slice(&param_set("WPNAV_SPEED", 300.0));
+            b
+        });
+        p.target_component = 154;
+        let out = r.companion(id::PARAM_SET, &p.encode());
+        assert!(to_fc(&out).is_empty());
+        assert_eq!(r.last_event().reason, "wrong_target");
+        let out = r.companion(id::PARAM_SET, &param_set("WPNAV_SPEED", 300.0));
+        assert_eq!(to_fc(&out).len(), 1);
+    }
+
+    // ---- MG-4: companion heartbeat identity ------------------------------------
+
+    fn heartbeat_of(mav_type: u8) -> [u8; Heartbeat::LEN] {
+        Heartbeat {
+            custom_mode: 0,
+            mav_type,
+            autopilot: MAV_AUTOPILOT_INVALID,
+            base_mode: 0,
+            system_status: MAV_STATE_ACTIVE,
+            mavlink_version: 3,
+        }
+        .encode()
+    }
+
+    #[test]
+    fn mg4_gcs_identity_heartbeats_are_withheld_but_keep_the_watchdog_fed() {
+        let mut r = Rig::flying();
+        // System id 255 is the ground station's (SYSID_MYGCS): withheld, so
+        // the companion cannot hold off the autopilot's GCS failsafe.
+        let out = r.companion_from(
+            (255, 190),
+            id::HEARTBEAT,
+            &heartbeat_of(MAV_TYPE_ONBOARD_CONTROLLER),
+        );
+        assert!(to_fc(&out).is_empty());
+        // MAV_TYPE_GCS from any system id: withheld.
+        let out = r.companion_from((42, 190), id::HEARTBEAT, &heartbeat_of(MAV_TYPE_GCS));
+        assert!(to_fc(&out).is_empty());
+        // An onboard controller with its own identity: forwarded unchanged.
+        let ok = heartbeat_of(MAV_TYPE_ONBOARD_CONTROLLER);
+        let out = r.companion_from((42, 191), id::HEARTBEAT, &ok);
+        let fwd = to_fc(&out);
+        assert_eq!(fwd.len(), 1);
+        assert_eq!((fwd[0].sysid, fwd[0].compid), (42, 191));
+        // One audit record per withheld identity, not one per heartbeat.
+        for _ in 0..5 {
+            r.companion_from((255, 190), id::HEARTBEAT, &heartbeat_of(MAV_TYPE_GCS));
+        }
+        let withheld: Vec<Event> = r
+            .events(Kind::System)
+            .into_iter()
+            .filter(|e| e.reason == "companion_heartbeat_withheld")
+            .collect();
+        assert_eq!(withheld.len(), 2, "{withheld:?}");
+        assert_eq!(withheld[0].detail["cause"], "gcs_system_id");
+        assert_eq!(withheld[1].detail["cause"], "gcs_mav_type");
+        // Withheld heartbeats still prove the companion is alive.
+        for t in (100..=2000).step_by(100) {
+            r.now = t;
+            r.fc(id::HEARTBEAT, &hb(4, true).encode());
+            r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+            r.companion_from((255, 190), id::HEARTBEAT, &heartbeat_of(MAV_TYPE_GCS));
+            r.tick();
+        }
+        assert_eq!(r.guard.state(), State::Active);
+        assert!(r.events(Kind::WatchdogTrip).is_empty());
+    }
+
+    #[test]
+    fn mg4_configured_companion_identity_is_the_only_one_forwarded() {
+        let mut cfg = guard_config();
+        cfg.supervisor.companion_sysid = Some(42);
+        cfg.supervisor.companion_compid = Some(191);
+        let mut r = Rig::new(cfg);
+        let ok = heartbeat_of(MAV_TYPE_ONBOARD_CONTROLLER);
+        assert!(to_fc(&r.companion_from((42, 190), id::HEARTBEAT, &ok)).is_empty());
+        assert!(to_fc(&r.companion_from((43, 191), id::HEARTBEAT, &ok)).is_empty());
+        assert_eq!(
+            to_fc(&r.companion_from((42, 191), id::HEARTBEAT, &ok)).len(),
+            1
+        );
+        let causes: Vec<String> = r
+            .events(Kind::System)
+            .into_iter()
+            .filter(|e| e.reason == "companion_heartbeat_withheld")
+            .map(|e| e.detail["cause"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            causes,
+            ["companion_identity_mismatch", "companion_identity_mismatch"]
+        );
+    }
+
+    // ---- MG-9: fallback home after a heartbeat gap -----------------------------
+
+    #[test]
+    fn mg9_fallback_home_is_not_relatched_after_a_heartbeat_gap() {
+        let mut r = Rig::new(guard_config());
+        // No HOME_POSITION from this autopilot: the fallback is all there is.
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 0.0, 0).encode());
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        r.fc(id::HEARTBEAT, &hb(4, false).encode());
+        r.now = 100;
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        // Fly 40 m out.
+        r.now = 1000;
+        r.fc(
+            id::GLOBAL_POSITION_INT,
+            &gpi_at(40.0, 0.0, 10.0, 0).encode(),
+        );
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        assert!((r.guard.policy().distance_from_home_m(1000).unwrap() - 40.0).abs() < 0.1);
+        // The autopilot heartbeat goes silent past the 3 s timeout.
+        r.now = 4200;
+        r.tick();
+        assert_eq!(r.guard.state(), State::AwaitingVehicle);
+        // The link recovers with the vehicle still armed and 40 m out.
+        r.now = 4300;
+        r.fc(
+            id::GLOBAL_POSITION_INT,
+            &gpi_at(40.0, 0.0, 10.0, 0).encode(),
+        );
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        let d = r.guard.policy().distance_from_home_m(4300).unwrap();
+        assert!((d - 40.0).abs() < 0.1, "home moved: {d} m from home");
+        let reasons: Vec<String> = r
+            .events(Kind::System)
+            .into_iter()
+            .map(|e| e.reason)
+            .collect();
+        assert_eq!(
+            reasons
+                .iter()
+                .filter(|x| *x == "home_fallback_latched")
+                .count(),
+            2,
+            "startup fix and the observed arming only: {reasons:?}"
+        );
+        // Armed before the gap and after it: no new arming is reported.
+        let armed: Vec<Event> = r
+            .events(Kind::System)
+            .into_iter()
+            .filter(|e| e.reason == "vehicle_armed")
+            .collect();
+        assert_eq!(armed.len(), 1);
+        assert_eq!(armed[0].detail["transition_observed"], true);
+    }
+
+    #[test]
+    fn mg9_arming_during_a_gap_keeps_the_pre_gap_home_and_asks_for_home() {
+        let mut cfg = guard_config();
+        cfg.request_streams = true;
+        let mut r = Rig::new(cfg);
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 0.0, 0).encode());
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        r.fc(id::HEARTBEAT, &hb(4, false).encode());
+        r.tick();
+        r.now = 3200;
+        r.tick();
+        assert_eq!(r.guard.state(), State::AwaitingVehicle);
+        // Armed and airborne by the time the link is back.
+        r.now = 3300;
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(25.0, 0.0, 8.0, 0).encode());
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        assert_eq!(r.guard.state(), State::Active);
+        let d = r.guard.policy().distance_from_home_m(3300).unwrap();
+        assert!((d - 25.0).abs() < 0.1, "home moved: {d} m from home");
+        let armed: Vec<Event> = r
+            .events(Kind::System)
+            .into_iter()
+            .filter(|e| e.reason == "vehicle_armed")
+            .collect();
+        assert_eq!(armed.len(), 1);
+        assert_eq!(armed[0].detail["transition_observed"], false);
+        let home_requests = to_fc(&r.tick())
+            .into_iter()
+            .filter(|f| f.msgid == id::COMMAND_LONG)
+            .map(|f| CommandLong::decode(&f.payload_padded()))
+            .filter(|c| {
+                c.command == cmd::REQUEST_MESSAGE && c.params[0] == id::HOME_POSITION as f32
+            })
+            .count();
+        assert_eq!(home_requests, 1, "HOME_POSITION is requested on recovery");
     }
 }

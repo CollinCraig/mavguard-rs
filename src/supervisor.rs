@@ -93,8 +93,12 @@ pub enum Event {
         /// Time since the last heartbeat.
         silent_ms: u64,
     },
-    /// Vehicle armed.
+    /// Vehicle armed, and the disarmed-to-armed transition itself was seen.
     Armed,
+    /// Vehicle reported armed, but the moment of arming was not seen: it was
+    /// already armed in the first heartbeat, or it armed during a heartbeat
+    /// gap. The vehicle may already be in flight.
+    ArmedUnobserved,
     /// Vehicle disarmed.
     Disarmed,
     /// Vehicle left guided mode while the companion held control.
@@ -295,9 +299,22 @@ impl Supervisor {
                     }));
                 }
             }
-            _ => {
+            // Seen again after a heartbeat gap. A vehicle that was armed
+            // before the gap and still is did not arm now. One that armed
+            // during the gap did so at a moment and place nobody saw.
+            Some(p) => {
+                if p.armed != now.armed {
+                    actions.push(Action::Report(if now.armed {
+                        Event::ArmedUnobserved
+                    } else {
+                        Event::Disarmed
+                    }));
+                }
+            }
+            // First heartbeat: the vehicle was already armed.
+            None => {
                 if now.armed {
-                    actions.push(Action::Report(Event::Armed));
+                    actions.push(Action::Report(Event::ArmedUnobserved));
                 }
             }
         }
@@ -880,5 +897,59 @@ pub(crate) mod tests {
         assert_eq!(State::YieldedToPilot.code(), 2);
         assert_eq!(State::WatchdogTripped.code(), 3);
         assert_eq!(State::YieldedToPilot.as_str(), "YIELDED_TO_PILOT");
+    }
+
+    /// MG-9: leaving AwaitingVehicle while armed used to report Armed again,
+    /// which re-latched the fallback home at the in-flight position.
+    #[test]
+    fn mg9_arming_is_reported_as_observed_only_on_a_seen_transition() {
+        // Observed disarmed -> armed: Armed.
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 0);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 100);
+        assert_eq!(events(&a), vec![&Event::Armed]);
+
+        // Heartbeat gap with the vehicle armed throughout: nothing.
+        s.on_companion_heartbeat(255, 190, 3000);
+        s.tick(3200);
+        assert_eq!(s.state(), State::AwaitingVehicle);
+        s.on_companion_heartbeat(255, 190, 3300);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3300);
+        assert!(
+            !events(&a)
+                .iter()
+                .any(|e| matches!(e, Event::Armed | Event::ArmedUnobserved)),
+            "{a:?}"
+        );
+        assert_eq!(s.state(), State::Active);
+    }
+
+    #[test]
+    fn mg9_arming_during_a_gap_or_before_startup_is_unobserved() {
+        // Armed in the very first heartbeat.
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 0);
+        assert!(events(&a).contains(&&Event::ArmedUnobserved));
+        assert!(!events(&a).contains(&&Event::Armed));
+
+        // Disarmed before a gap, armed after it.
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 0);
+        s.tick(3100);
+        assert_eq!(s.state(), State::AwaitingVehicle);
+        s.on_companion_heartbeat(255, 190, 3200);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3200);
+        assert!(events(&a).contains(&&Event::ArmedUnobserved));
+        assert!(!events(&a).contains(&&Event::Armed));
+
+        // Armed before a gap, disarmed after it: still a Disarmed edge.
+        let mut s = flying(0);
+        s.tick(3100);
+        s.on_companion_heartbeat(255, 190, 3200);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, false), 3200);
+        assert!(events(&a).contains(&&Event::Disarmed));
     }
 }
