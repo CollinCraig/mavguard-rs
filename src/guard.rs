@@ -136,7 +136,8 @@ pub struct Stats {
     pub clamped: u64,
     /// Companion frames refused.
     pub denied: u64,
-    /// Watchdog trips and retries.
+    /// Watchdog trip actions: the trip, a held mode command sent later, and
+    /// each retry.
     pub watchdog_trips: u64,
     /// Guided-mode exits while the companion held control.
     pub pilot_overrides: u64,
@@ -1189,6 +1190,7 @@ impl Guard {
                 attempt,
                 fallback_mode,
                 escalated,
+                mode_sent,
             } => {
                 self.stats.watchdog_trips += 1;
                 let ev = Event::new(Kind::WatchdogTrip, now_ms, "companion_heartbeat_timeout")
@@ -1198,13 +1200,25 @@ impl Guard {
                     .with("fallback_mode", fallback_mode)
                     .with("fallback_mode_name", copter_mode_name(fallback_mode))
                     .with("escalated", escalated)
-                    .with("actions", json!(["zero_velocity_setpoint", "do_set_mode"]));
+                    .with("mode_sent", mode_sent)
+                    .with(
+                        "actions",
+                        if mode_sent {
+                            json!(["zero_velocity_setpoint", "do_set_mode"])
+                        } else {
+                            json!(["zero_velocity_setpoint"])
+                        },
+                    );
                 self.audit.record(ev);
-                let text = format!(
-                    "mavguard: WATCHDOG {} -> {}",
-                    if escalated { "ESCALATE" } else { "TRIP" },
-                    copter_mode_name(fallback_mode)
-                );
+                let text = if mode_sent {
+                    format!(
+                        "mavguard: WATCHDOG {} -> {}",
+                        if escalated { "ESCALATE" } else { "TRIP" },
+                        copter_mode_name(fallback_mode)
+                    )
+                } else {
+                    "mavguard: WATCHDOG TRIP -> stop, mode held".to_string()
+                };
                 self.statustext(None, severity::CRITICAL, &text, out);
             }
             SupEvent::FallbackConfirmed { mode, latency_ms } => {
@@ -2138,6 +2152,9 @@ pub(crate) mod tests {
     #[test]
     fn watchdog_trip_stops_vehicle_and_commands_fallback_mode() {
         let mut r = Rig::flying();
+        // A fresh autopilot heartbeat that shows GUIDED.
+        r.now = 300;
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
         r.now = 500;
         assert!(r.tick().is_empty());
         r.now = 501;
@@ -2174,6 +2191,60 @@ pub(crate) mod tests {
             "mavguard: WATCHDOG TRIP -> LOITER"
         );
         assert_eq!(r.guard.state(), State::WatchdogTripped);
+    }
+
+    /// Review fix: on a stale view of the vehicle the trip sends only the
+    /// zero-velocity setpoint (ArduCopter ignores it outside guided modes),
+    /// and DO_SET_MODE waits for a fresh heartbeat that still shows GUIDED.
+    #[test]
+    fn stale_view_trip_holds_the_mode_command_until_a_fresh_heartbeat() {
+        let mut r = Rig::flying();
+        // The newest autopilot heartbeat is from t=0, 501 ms old at the trip.
+        r.now = 501;
+        let out = r.tick();
+        let fwd = to_fc(&out);
+        assert_eq!(fwd.len(), 1);
+        assert_eq!(fwd[0].msgid, id::SET_POSITION_TARGET_LOCAL_NED);
+        let trips = r.events(Kind::WatchdogTrip);
+        assert_eq!(trips.len(), 1);
+        assert_eq!(trips[0].detail["mode_sent"], false);
+        assert_eq!(trips[0].detail["attempt"], 0);
+        assert_eq!(
+            StatusText::decode(&to_companion(&out)[0].1.payload_padded()).text,
+            "mavguard: WATCHDOG TRIP -> stop, mode held"
+        );
+        assert_eq!(r.guard.state(), State::WatchdogTripped);
+        r.now = 800;
+        assert!(to_fc(&r.tick()).is_empty());
+
+        // The next autopilot heartbeat still shows GUIDED: LOITER goes out.
+        r.now = 900;
+        let out = r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        let cmds: Vec<_> = urgent(&out)
+            .into_iter()
+            .filter(|f| f.msgid == id::COMMAND_LONG)
+            .map(|f| CommandLong::decode(&f.payload_padded()))
+            .collect();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(cmds[0].command, cmd::DO_SET_MODE);
+        assert_eq!(cmds[0].params[1], 5.0);
+        let trips = r.events(Kind::WatchdogTrip);
+        assert_eq!(trips.len(), 2);
+        assert_eq!(trips[1].detail["mode_sent"], true);
+        assert_eq!(trips[1].detail["attempt"], 1);
+
+        // Had it shown a pilot mode instead, nothing would have been sent.
+        let mut r = Rig::flying();
+        r.now = 501;
+        r.tick();
+        r.now = 900;
+        let out = r.fc(id::HEARTBEAT, &hb(2, true).encode());
+        assert!(urgent(&out).is_empty());
+        for t in [1500u64, 2500, 3500] {
+            r.now = t;
+            r.fc(id::HEARTBEAT, &hb(2, true).encode());
+            assert!(urgent(&r.tick()).is_empty(), "t={t}");
+        }
     }
 
     /// L3: when the autopilot keeps reporting GUIDED after two LOITER

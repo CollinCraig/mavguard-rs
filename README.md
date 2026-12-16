@@ -27,7 +27,10 @@ It stops a companion from:
 
 If the companion goes silent while the vehicle is armed in GUIDED, the guard
 sends a zero-velocity setpoint and switches the vehicle to LOITER, or to LAND
-if the autopilot refuses LOITER twice (both configurable).
+if the autopilot refuses LOITER twice (both configurable). Mode commands only
+go out while the autopilot's newest heartbeat is at most 500 ms old and still
+shows GUIDED, so a pilot switch the guard has not seen yet is overridden at
+most within that window.
 
 **Status.** Built for a Raspberry Pi 5 wired to a Pixhawk 6C running
 ArduCopter. Tested in ArduCopter SITL and on a physical Pixhawk 6C over USB

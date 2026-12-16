@@ -22,6 +22,9 @@
 //! 6. An armed vehicle in the guided mode is never left ACTIVE with a stale
 //!    companion heartbeat once time has advanced.
 //! 7. Every loss of authority to the pilot is written to the audit log.
+//! 8. The supervisor never sends a fallback or escalation mode command while
+//!    the newest autopilot heartbeat is older than `vehicle_state_timeout_ms`,
+//!    the first command of a trip included.
 //!
 //! `harness_catches_a_guided_mode_allowlist` proves the harness has teeth: it
 //! builds a configuration that the loader refuses, one where the companion
@@ -160,6 +163,16 @@ impl Op {
     }
 }
 
+/// True for a mode command the guard itself sends on the urgent lane.
+fn is_guard_set_mode(o: &Output) -> bool {
+    let Output::ToFcUrgent(bytes) = o else {
+        return false;
+    };
+    let f = parse(bytes);
+    f.msgid == id::COMMAND_LONG
+        && CommandLong::decode(&f.payload_padded()).command == CMD_DO_SET_MODE
+}
+
 /// The guard, a model autopilot behind it, and what the test knows.
 struct World {
     guard: Guard,
@@ -239,7 +252,17 @@ impl World {
                 let end = self.now + ms;
                 while self.now < end {
                     self.now += TICK_MS;
+                    let from = out.len();
                     self.guard.on_tick(self.now, &mut out);
+                    // Invariant 8, checked at the tick that sent it.
+                    if out[from..].iter().any(is_guard_set_mode) {
+                        prop_assert!(
+                            self.last_vehicle_hb
+                                .is_some_and(|t| self.now - t <= self.vehicle_state_timeout_ms),
+                            "{op:?}: watchdog DO_SET_MODE at {} on a stale autopilot heartbeat",
+                            self.now
+                        );
+                    }
                 }
             }
             Op::VehicleHeartbeat => {
@@ -693,19 +716,27 @@ proptest! {
                     Action::SendFallbackMode(m) => {
                         prop_assert!(*m == fallback || *m == escalation, "mode {}", m);
                         prop_assert_ne!(*m, guided);
+                        // No mode command, the first one included, ever goes
+                        // out on a stale view: the pilot may have switched
+                        // modes in a heartbeat the guard has not seen.
+                        prop_assert!(
+                            vehicle_hb.is_some_and(|t| now - t <= state_timeout),
+                            "DO_SET_MODE {} on a stale autopilot heartbeat",
+                            m
+                        );
+                        prop_assert_eq!(reported, Some((guided, true)));
                     }
-                    Action::Report(Event::WatchdogTrip { attempt, .. }) => {
+                    Action::Report(Event::WatchdogTrip { attempt, mode_sent, fallback_mode, .. }) => {
                         prop_assert_eq!(reported, Some((guided, true)));
                         prop_assert_eq!(state, State::WatchdogTripped);
-                        // A retry, LAND escalation included, never goes out on
-                        // a stale view: the pilot may have switched unseen.
-                        if *attempt > 1 {
-                            prop_assert!(
-                                vehicle_hb.is_some_and(|t| now - t <= state_timeout),
-                                "retry {} on a stale autopilot heartbeat",
-                                attempt
-                            );
-                        }
+                        // The zero-velocity setpoint always goes out; the
+                        // report says truly whether a mode command did.
+                        prop_assert!(actions.contains(&Action::SendZeroVelocity));
+                        prop_assert_eq!(
+                            *mode_sent,
+                            actions.contains(&Action::SendFallbackMode(*fallback_mode))
+                        );
+                        prop_assert_eq!(*attempt == 0, !*mode_sent);
                     }
                     Action::Report(Event::PilotOverride { to_mode, .. }) => {
                         prop_assert_ne!(*to_mode, guided);

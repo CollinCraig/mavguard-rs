@@ -139,11 +139,16 @@ companion_heartbeat_timeout_ms = 500
 watchdog_fallback_mode = 5
 retry_interval_ms = 1000
 
-# The zero-velocity setpoint and the mode command are repeated every
-# retry_interval_ms until the autopilot leaves GUIDED, but only while the
-# newest autopilot heartbeat is within vehicle_state_timeout_ms, so a retry
-# never overrides a pilot mode switch the guard has not seen. ArduCopter
-# refuses LOITER without a position estimate. A command counts as refused
+# A trip sends the zero-velocity setpoint at once (ArduCopter acts on it only
+# in a guided mode). Every mode command, the first one included, goes out
+# only while the newest autopilot heartbeat is within vehicle_state_timeout_ms
+# and shows GUIDED; on an older view it waits for the next heartbeat, and a
+# heartbeat in another mode ends the trip's mode commands. That bounds the
+# risk instead of removing it: a pilot switch made within about the last
+# 500 ms, whose heartbeat has not arrived yet, can still be overridden once.
+# The onboard Lua watchdog is the backstop. The setpoint and the mode command
+# are repeated every retry_interval_ms until the autopilot leaves GUIDED, on
+# the same condition. ArduCopter refuses LOITER without a position estimate. A command counts as refused
 # when a fresh autopilot heartbeat from at least half a retry interval later
 # still reports GUIDED. After escalate_after_refusals refusals the retries command
 # escalation_mode instead. LAND needs no position estimate. Must be one of

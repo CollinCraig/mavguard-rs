@@ -127,13 +127,18 @@ pub enum Event {
     WatchdogTrip {
         /// Age of the last companion heartbeat (or time since start).
         stale_ms: u64,
-        /// 1 for the trip itself, higher for retries.
+        /// Number of this mode command: 1 for the first, higher for
+        /// retries, 0 for a trip whose mode command is held back.
         attempt: u32,
-        /// Mode being commanded.
+        /// Mode being commanded (or, when held back, the one planned).
         fallback_mode: u32,
         /// True when the fallback was refused often enough that the
         /// escalation mode is being commanded instead.
         escalated: bool,
+        /// False when only the zero-velocity setpoint went out: the newest
+        /// autopilot heartbeat was too old to know the vehicle is still in
+        /// guided, so the mode command waits for a fresh one.
+        mode_sent: bool,
     },
     /// Vehicle left guided mode after a trip.
     FallbackConfirmed {
@@ -171,6 +176,8 @@ struct Vehicle {
 struct Trip {
     at_ms: u64,
     last_action_ms: u64,
+    /// Mode commands sent so far. 0 while the first one waits for a fresh
+    /// autopilot heartbeat.
     attempts: u32,
     /// Attempts the autopilot visibly refused: a heartbeat arrived well after
     /// the command and still reported the guided mode.
@@ -448,7 +455,23 @@ impl Supervisor {
         }
     }
 
-    fn fire(&mut self, now_ms: u64, attempt: u32, refusals: u32, actions: &mut Vec<Action>) {
+    /// True when the newest autopilot heartbeat is recent enough to act on
+    /// the mode it reports.
+    fn vehicle_fresh(&self, now_ms: u64) -> bool {
+        self.vehicle_age_ms(now_ms)
+            .is_some_and(|age| age <= self.cfg.vehicle_state_timeout_ms)
+    }
+
+    /// Send the zero-velocity setpoint and, when `send_mode`, the mode
+    /// command for this attempt.
+    fn fire(
+        &mut self,
+        now_ms: u64,
+        attempt: u32,
+        refusals: u32,
+        send_mode: bool,
+        actions: &mut Vec<Action>,
+    ) {
         let escalated = refusals >= self.cfg.escalate_after_refusals;
         let mode = if escalated {
             self.cfg.escalation_mode
@@ -456,25 +479,36 @@ impl Supervisor {
             self.cfg.fallback_mode
         };
         actions.push(Action::SendZeroVelocity);
-        actions.push(Action::SendFallbackMode(mode));
+        if send_mode {
+            actions.push(Action::SendFallbackMode(mode));
+        }
         actions.push(Action::Report(Event::WatchdogTrip {
             stale_ms: self.companion_age_ms(now_ms),
             attempt,
             fallback_mode: mode,
             escalated,
+            mode_sent: send_mode,
         }));
     }
 
+    /// Trip the watchdog. The zero-velocity setpoint goes out at once: the
+    /// autopilot acts on it only in a guided mode, so it can stop a vehicle
+    /// that still flies the dead companion's last target but cannot disturb
+    /// a pilot mode. The mode command needs a fresh heartbeat that shows
+    /// guided, or it would override a pilot takeover the guard has not seen
+    /// yet. When the view is stale it waits for the next heartbeat: guided
+    /// sends it then, any other mode ends the trip's mode commands.
     fn trip(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        let fresh = self.vehicle_fresh(now_ms);
         self.state = State::WatchdogTripped;
         self.trip = Some(Trip {
             at_ms: now_ms,
             last_action_ms: now_ms,
-            attempts: 1,
+            attempts: u32::from(fresh),
             refusals: 0,
             left_guided: false,
         });
-        self.fire(now_ms, 1, 0, actions);
+        self.fire(now_ms, u32::from(fresh), 0, fresh, actions);
     }
 
     fn restore(&mut self, reason: &'static str, actions: &mut Vec<Action>) {
@@ -523,9 +557,18 @@ impl Supervisor {
                     // now would override it. The retry waits instead, and
                     // the next heartbeat either shows guided (the retry goes
                     // out at once) or shows the pilot's mode (retries end).
-                    let fresh =
-                        now_ms.saturating_sub(v.last_hb_ms) <= self.cfg.vehicle_state_timeout_ms;
-                    if fresh
+                    let fresh = self.vehicle_fresh(now_ms);
+                    if fresh && trip.attempts == 0 {
+                        // The trip found the view stale and held the first
+                        // mode command back. This fresh heartbeat still shows
+                        // guided: send it now.
+                        self.trip = Some(Trip {
+                            last_action_ms: now_ms,
+                            attempts: 1,
+                            ..trip
+                        });
+                        self.fire(now_ms, 1, 0, true, actions);
+                    } else if fresh
                         && now_ms.saturating_sub(trip.last_action_ms) >= self.cfg.retry_interval_ms
                     {
                         // The previous command counts as refused only when
@@ -544,7 +587,7 @@ impl Supervisor {
                             refusals,
                             ..trip
                         });
-                        self.fire(now_ms, attempt, refusals, actions);
+                        self.fire(now_ms, attempt, refusals, true, actions);
                     }
                 } else if !stale {
                     // Disarmed on the ground without ever leaving guided.
@@ -692,6 +735,7 @@ pub(crate) mod tests {
     #[test]
     fn watchdog_trips_exactly_after_timeout_when_armed_in_guided() {
         let mut s = flying(1000);
+        assert!(s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1400).is_empty());
         assert!(
             s.tick(1500).is_empty(),
             "exactly at the timeout is still fresh"
@@ -709,6 +753,7 @@ pub(crate) mod tests {
                     attempt: 1,
                     fallback_mode: 5,
                     escalated: false,
+                    mode_sent: true,
                 }),
             ]
         );
@@ -761,6 +806,7 @@ pub(crate) mod tests {
     #[test]
     fn fallback_is_retried_until_the_vehicle_leaves_guided() {
         let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 200);
         assert!(has_trip(&s.tick(501)));
         assert!(s.tick(1000).is_empty());
         // Retries need a fresh autopilot heartbeat that still shows GUIDED.
@@ -805,14 +851,25 @@ pub(crate) mod tests {
                 attempt,
                 fallback_mode,
                 escalated,
+                mode_sent,
                 ..
             } => {
-                assert!(actions.contains(&Action::SendFallbackMode(*fallback_mode)));
                 assert!(actions.contains(&Action::SendZeroVelocity));
-                Some((*attempt, *fallback_mode, *escalated))
+                if *mode_sent {
+                    assert!(actions.contains(&Action::SendFallbackMode(*fallback_mode)));
+                    Some((*attempt, *fallback_mode, *escalated))
+                } else {
+                    assert!(!sends_mode(actions), "held trip sent a mode command");
+                    None
+                }
             }
             _ => None,
         })
+    }
+    fn sends_mode(actions: &[Action]) -> bool {
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::SendFallbackMode(_)))
     }
 
     /// L3: LOITER needs a position estimate, so the autopilot can refuse it
@@ -821,6 +878,7 @@ pub(crate) mod tests {
     #[test]
     fn l3_refused_fallback_escalates_to_land() {
         let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 200);
         assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
         // Heartbeats well after each command still report GUIDED.
         assert!(s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200).is_empty());
@@ -860,6 +918,7 @@ pub(crate) mod tests {
         // Two refusals, so the next retry would be LAND.
         let two_refusals = || {
             let mut s = flying(0);
+            s.on_vehicle_heartbeat(1, 1, &hb(4, true), 200);
             assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
             s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200);
             assert_eq!(commanded(&s.tick(1501)), Some((2, 5, false)));
@@ -883,6 +942,7 @@ pub(crate) mod tests {
 
         // The plain LOITER retry is held back too.
         let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 200);
         assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
         assert!(s.tick(1501).is_empty());
         assert!(s.tick(2501).is_empty());
@@ -893,6 +953,7 @@ pub(crate) mod tests {
     #[test]
     fn l3_fresh_pilot_mode_ends_the_retries() {
         let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 200);
         assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
         s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200);
         assert_eq!(commanded(&s.tick(1501)), Some((2, 5, false)));
@@ -916,6 +977,7 @@ pub(crate) mod tests {
         // Same after the escalation was already sent: LAND is not repeated
         // over the pilot's STABILIZE.
         let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 200);
         s.tick(501);
         s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200);
         s.tick(1501);
@@ -927,6 +989,77 @@ pub(crate) mod tests {
         assert!(s.tick(4601).is_empty());
     }
 
+    /// Review fix: the first mode command needs a fresh view too. On a stale
+    /// view the trip sends only the zero-velocity setpoint, which ArduCopter
+    /// acts on only in a guided mode, so it cannot disturb a pilot mode.
+    #[test]
+    fn stale_view_trip_sends_the_setpoint_but_holds_the_mode_command() {
+        let mut s = flying(0);
+        // The newest autopilot heartbeat is 501 ms old at the trip.
+        let a = s.tick(501);
+        assert_eq!(
+            a,
+            vec![
+                Action::SendZeroVelocity,
+                Action::Report(Event::WatchdogTrip {
+                    stale_ms: 501,
+                    attempt: 0,
+                    fallback_mode: 5,
+                    escalated: false,
+                    mode_sent: false,
+                }),
+            ]
+        );
+        assert_eq!(s.state(), State::WatchdogTripped);
+        assert_eq!(s.gate_control(501), Err("watchdog_tripped"));
+        // Still no heartbeat: nothing more goes out, however long it takes.
+        for t in [800u64, 1501, 2501] {
+            assert!(s.tick(t).is_empty(), "t={t}");
+        }
+    }
+
+    #[test]
+    fn held_mode_command_goes_out_on_the_next_fresh_guided_heartbeat() {
+        let mut s = flying(0);
+        assert!(commanded(&s.tick(501)).is_none());
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 900);
+        assert_eq!(commanded(&a), Some((1, 5, false)));
+        assert!(has_trip(&a));
+        // That command starts the retry clock: no repeat before 1900.
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1500);
+        assert!(s.tick(1899).is_empty());
+        assert_eq!(commanded(&s.tick(1900)), Some((2, 5, false)));
+        // The FallbackConfirmed latency still counts from the trip.
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(5, true), 2000);
+        assert_eq!(
+            events(&a),
+            vec![&Event::FallbackConfirmed {
+                mode: 5,
+                latency_ms: 1499
+            }]
+        );
+    }
+
+    #[test]
+    fn held_mode_command_is_dropped_when_the_fresh_heartbeat_shows_a_pilot_mode() {
+        let mut s = flying(0);
+        assert!(commanded(&s.tick(501)).is_none());
+        // The pilot switched to ALT_HOLD in a lost heartbeat.
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(2, true), 900);
+        assert_eq!(
+            a,
+            vec![Action::Report(Event::FallbackConfirmed {
+                mode: 2,
+                latency_ms: 399
+            })]
+        );
+        for t in [1500u64, 2500, 3500] {
+            assert!(!sends_mode(&s.on_vehicle_heartbeat(1, 1, &hb(2, true), t)));
+            assert!(s.tick(t + 1).is_empty(), "t={t}");
+        }
+        assert_eq!(s.state(), State::WatchdogTripped);
+    }
+
     #[test]
     fn l3_escalation_follows_the_configuration() {
         let mut cfg = test_config();
@@ -934,7 +1067,7 @@ pub(crate) mod tests {
         cfg.escalation_mode = 17;
         let mut s = Supervisor::new(cfg, 0);
         s.on_companion_heartbeat(255, 190, 0);
-        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 200);
         assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
         s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1100);
         assert_eq!(commanded(&s.tick(1501)), Some((2, 17, true)));

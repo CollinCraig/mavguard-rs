@@ -262,8 +262,19 @@ The companion must send `HEARTBEAT`. If none arrives for
 `companion_heartbeat_timeout_ms` (default 500) while the vehicle is armed in
 GUIDED, the guard:
 
-1. sends a zero-velocity `SET_POSITION_TARGET_LOCAL_NED`,
-2. sends `DO_SET_MODE` to `watchdog_fallback_mode` (default 5, LOITER), and
+1. sends a zero-velocity `SET_POSITION_TARGET_LOCAL_NED` at once.
+   ArduCopter 4.7 acts on it only in a guided mode (GUIDED, GUIDED_NOGPS,
+   or AUTO running a guided leg) and ignores it in every other mode, so it
+   can stop a vehicle still flying the dead companion's last target but
+   cannot disturb a mode the pilot has chosen, even if the guard has not
+   seen that switch yet,
+2. sends `DO_SET_MODE` to `watchdog_fallback_mode` (default 5, LOITER) once
+   an autopilot heartbeat no older than `vehicle_state_timeout_ms` (default
+   500) shows GUIDED. If the newest heartbeat is older at the trip, only the
+   setpoint goes out, announced as `WATCHDOG TRIP -> stop, mode held` and
+   audited with `mode_sent: false`. The next heartbeat either still shows
+   GUIDED, and the mode command goes out at once, or shows another mode, and
+   the trip sends no mode command at all. The guard then
    repeats both every `retry_interval_ms` until the autopilot reports the new
    mode. A command counts as refused when an autopilot heartbeat from at
    least half a retry interval later still reports GUIDED (ArduCopter
@@ -271,20 +282,23 @@ GUIDED, the guard:
    `escalate_after_refusals` refusals (default 2) the retries command
    `escalation_mode` (default 9, LAND) instead, written to the audit log
    with `escalated: true` and announced as `WATCHDOG ESCALATE`. LAND needs
-   no position estimate. Every retry after the first command, LOITER or
-   LAND, waits while the newest autopilot heartbeat is older than
-   `vehicle_state_timeout_ms`: the pilot may have switched modes in a lost
-   heartbeat, and a mode command then would override them. The next
-   heartbeat either still shows GUIDED, and the retry goes out at once, or
-   shows another mode, and the retries end. A companion heartbeat that comes
-   back meanwhile changes nothing, because the trip is latched (see below).
+   no position estimate. Every retry, LOITER or LAND, waits on a stale
+   view in the same way: the pilot may have switched modes in a lost
+   heartbeat, and a mode command then would override them. This bounds that
+   risk rather than removing it. A pilot switch made after the newest
+   heartbeat, within about the last 500 ms, is not visible yet, so one mode
+   command can still replace it; the next heartbeat then shows the
+   fallback mode and the guard stops commanding. The onboard Lua watchdog
+   is the backstop while the guard holds a command back. A companion
+   heartbeat that comes back meanwhile changes nothing, because the trip is
+   latched (see below).
 3. writes `WATCHDOG_TRIP` to the audit log and blocks companion control.
 
-Both frames travel on a separate urgent lane to the flight controller link.
-The link writer empties that lane before it takes the next forwarded frame,
-so a companion that floods the link with forwardable traffic can fill the
-forwarding queue, and have its own frames dropped, without delaying or
-dropping the fallback.
+The setpoint and the mode command travel on a separate urgent lane to the
+flight controller link. The link writer empties that lane before it takes
+the next forwarded frame, so a companion that floods the link with
+forwardable traffic can fill the forwarding queue, and have its own frames
+dropped, without delaying or dropping the fallback.
 
 The block is latched. A heartbeat that comes back does not restore control:
 the vehicle has to leave GUIDED and be put back into GUIDED (by the pilot or
@@ -721,6 +735,9 @@ every step these must hold:
 6. An armed vehicle in GUIDED is never left `ACTIVE` with a stale companion
    heartbeat once time has advanced.
 7. Every loss of authority to the pilot is in the audit log, exactly once.
+8. The guard sends a watchdog `DO_SET_MODE`, the first one of a trip
+   included, only while the newest autopilot heartbeat is no older than
+   `vehicle_state_timeout_ms`.
 
 Three more properties cover the bare state machine, the configuration
 loader (no input makes it accept GUIDED in `allowed_modes`, or a mode
