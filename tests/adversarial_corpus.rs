@@ -2,8 +2,8 @@
 //!
 //! Same generator, same configuration (`config/x500_v2.toml`) and same
 //! checks as the benchmark, with fewer frames so it stays fast in a debug
-//! build. Timing is not measured here. See the README section "Measured
-//! locally" for the full run.
+//! build. Timing is not measured here. See `docs/BENCHMARKS.md` for the full
+//! run.
 
 #[path = "../examples/bench_guard/corpus.rs"]
 mod corpus;

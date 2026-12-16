@@ -54,5 +54,6 @@ wiring and flight tests are pending.
 - tests/security_regressions.rs holds one regression test per finding of the 2026-12-15 security audit.
 - examples/bench_guard/ is the benchmark; tests/adversarial_corpus.rs runs its corpus under cargo test.
 - README.md is the overview: what the guard blocks, quick start, benchmark summary and limits.
+- docs/BENCHMARKS.md keeps the benchmark timings, corpus counts and check counts.
 - docs/REFERENCE.md holds every limit, configuration key, audit field, deployment step and recorded SITL and hardware result.
 - LICENSE contains the MIT license.

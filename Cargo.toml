@@ -18,7 +18,7 @@ categories = [
 ]
 # Repository tooling, hardware bench transcripts and README images stay on
 # GitHub. The published crate keeps the sources, tests, benchmark example,
-# shipped configuration, systemd unit and docs/REFERENCE.md.
+# shipped configuration, systemd unit, docs/REFERENCE.md and docs/BENCHMARKS.md.
 exclude = [
     ".github/",
     ".gitattributes",

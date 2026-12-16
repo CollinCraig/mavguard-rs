@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/CollinCraig/mavguard-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/mavguard-rs/actions/workflows/ci.yml)
 
-![mavguard-rs: companion to safety envelope to flight controller, with benchmark results](docs/assets/mavguard-preview.png)
+![mavguard-rs: companion to safety envelope to flight controller, showing what is forwarded, clamped and refused](docs/assets/mavguard-preview.png)
 
 `mavguard` is a MAVLink safety supervisor for drones. It runs on the companion
 computer, owns the link to the flight controller, and is the only way
@@ -30,7 +30,10 @@ sends a zero-velocity setpoint and switches the vehicle to LOITER, or to LAND
 if the autopilot refuses LOITER twice (both configurable). Mode commands only
 go out while the autopilot's newest heartbeat is at most 500 ms old and still
 shows GUIDED, so a pilot switch the guard has not seen yet is overridden at
-most within that window.
+most within that window. While the guard holds a mode command back on a stale
+view, the autopilot's own Lua watchdog
+([`companion_watchdog.lua`](https://github.com/CollinCraig/x500-v2-bringup/blob/main/scripts/companion_watchdog.lua))
+is the backstop.
 
 **Status.** Built for a Raspberry Pi 5 wired to a Pixhawk 6C running
 ArduCopter. Tested in ArduCopter SITL and on a physical Pixhawk 6C over USB
@@ -94,43 +97,18 @@ can hand control back. If the autopilot's heartbeat goes quiet for more than
 500 ms (`vehicle_state_timeout_ms`), companion control is refused until it
 returns, because a mode switch in a lost heartbeat would otherwise go unseen.
 
-## Measured locally
+## Benchmark
 
-Four full runs of `bench_guard` on 2026-12-16, on a desktop (AMD Ryzen 9
-5900X, Windows 11, Rust 1.100.1) that was also running other work. Each range
-is the lowest and highest of the four runs. Transcript:
-`verification/bench_guard_20261216_windows.txt`.
+`cargo run --release --example bench_guard` throws an adversarial corpus at
+the routing core: spoofed ids, geofence breaches, over-limit velocity,
+`PARAM_SET` on failsafe parameters, forced commands, RC override, wrong-target
+frames and attempts to take control back from the pilot, with a valid frame
+after every attack. The run passes only if no attack reaches the flight
+controller and every valid frame is forwarded byte for byte. `cargo test` runs
+the same corpus in `tests/adversarial_corpus.rs`.
 
-| Measurement | Result |
-| --- | --- |
-| In-limit setpoint, forwarded unchanged | p50 0.3 to 0.5 µs, p99 0.6 to 1.1 µs |
-| Over-limit setpoint, clamped and re-encoded | p50 0.5 to 0.8 µs, p99 1.2 to 2.5 µs |
-| Blocked command, refused with `COMMAND_ACK` | p50 0.4 to 0.7 µs, p99 1.2 to 1.6 µs |
-| Valid setpoint through the daemon, loopback TCP socket to socket | p50 107.8 to 114.5 µs, p99 250.4 to 274.4 µs, 0 of 40,000 lost |
-| 4 MiB of `0xFE` / `0xFD` start bytes through the parser | 0 frames out, 0 checksums computed |
-
-Adversarial corpus: with the vehicle armed in GUIDED at 10 m, 9 attack classes
-of 10,000 frames each (spoofed ids, geofence breaches, over-limit velocity,
-`PARAM_SET` on failsafe parameters, blocked and forced commands, RC override,
-wrong-target frames, retaking control from the pilot). 0 of 90,000 attack
-frames reached the flight controller, and all 80,000 valid frames between them
-were forwarded byte for byte. Same counts in every run. `cargo test` runs the
-same corpus in `tests/adversarial_corpus.rs`.
-
-What these numbers leave out:
-
-- The benchmark never writes an audit log. Timings use `NullSink`, which builds
-  each audit record and drops it: no audit writer thread, no JSONL file, no
-  disk I/O. The shipped binary's audit cost is not in these numbers.
-- The corpus sets `coalesce_window_ms` to 0 (shipped: 1000) so each refusal's
-  audit reason can be checked one to one. Coalescing only folds identical
-  records; decisions are the same either way.
-- The loopback row is mostly the OS TCP stack and thread wakeups. It measures
-  latency, not throughput.
-- This is software on one desktop, not flight data.
-
-Full tables and method: [Benchmark results](docs/REFERENCE.md#benchmark-results)
-and [Benchmark and adversarial corpus](docs/REFERENCE.md#benchmark-and-adversarial-corpus).
+Timings, corpus counts and what the numbers leave out (no audit disk I/O, one
+desktop, not flight data) are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Scope and limits
 
@@ -210,19 +188,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test
 ```
 
-- `cargo test` passes 255 tests on Rust 1.100.1 and 1.85.0: unit, loopback
-  (real TCP and UDP sockets), security regression, adversarial corpus and
-  property tests. The property tests check that no companion frame can undo a
-  pilot mode switch, a failsafe or a watchdog trip.
+- `cargo test` runs on Rust stable and on 1.85.0 (the Pi 5 compiler): unit,
+  loopback (real TCP and UDP sockets), security regression, adversarial corpus
+  and property tests. The property tests check that no companion frame can
+  undo a pilot mode switch, a failsafe or a watchdog trip.
 - CI runs fmt, clippy, tests and `cargo package` on stable, repeats clippy and
   tests on Rust 1.85, and cross-builds for `aarch64-unknown-linux-gnu`.
-- A live ArduCopter SITL test (33 of 33 checks) flies the vehicle through
-  mavguard and reads back what the autopilot actually did, with a positive
+- A live ArduCopter SITL test flies the vehicle through mavguard and reads back what the autopilot actually did, with a positive
   control on a bypass port (`cargo test --test sitl_live -- --ignored`, with
   `MAVGUARD_SITL_BIN` and `MAVGUARD_SITL_PARM` set).
-- On a physical Pixhawk 6C (ArduCopter 4.7.3, USB, props off), 6 of 6
-  dangerous requests were refused and `FENCE_ENABLE` read back unchanged.
-  Transcripts are in `verification/`.
+- On a physical Pixhawk 6C (ArduCopter 4.7.3, USB, props off), motor test,
+  flight termination, reboot, fence disable, forced arming and a `PARAM_SET`
+  of `FENCE_ENABLE=0` were all refused, and a fresh parameter read from the
+  Pixhawk showed `FENCE_ENABLE` still at 1. That readback is the point: it
+  checks the autopilot, not the guard's own log. Transcripts are in
+  `verification/`. The TELEM2 UART link and flight behavior are untested.
 
 Results, SITL tables and hardware runs: [Verification](docs/REFERENCE.md#verification).
 

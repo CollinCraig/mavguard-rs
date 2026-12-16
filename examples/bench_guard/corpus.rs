@@ -1,8 +1,8 @@
 //! Adversarial corpus for the routing core.
 //!
 //! Shared by the benchmark (`cargo run --release --example bench_guard`) and
-//! by `tests/adversarial_corpus.rs`, so the numbers in the README and the
-//! assertions in `cargo test` come from the same code.
+//! by `tests/adversarial_corpus.rs`, so the numbers in `docs/BENCHMARKS.md`
+//! and the assertions in `cargo test` come from the same code.
 //!
 //! The guard is loaded with the shipped `config/x500_v2.toml` and put in the
 //! state where attacks matter most: vehicle armed in GUIDED at 10 m over
