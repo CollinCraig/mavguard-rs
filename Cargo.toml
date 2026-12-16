@@ -16,13 +16,14 @@ categories = [
     "embedded",
     "network-programming",
 ]
-# Repository tooling and hardware bench transcripts stay on GitHub. The
-# published crate keeps the sources, tests, benchmark example, shipped
-# configuration and systemd unit.
+# Repository tooling, hardware bench transcripts and README images stay on
+# GitHub. The published crate keeps the sources, tests, benchmark example,
+# shipped configuration, systemd unit and docs/REFERENCE.md.
 exclude = [
     ".github/",
     ".gitattributes",
     ".gitignore",
+    "docs/assets/",
     "llms.txt",
     "scripts/",
     "tools/",

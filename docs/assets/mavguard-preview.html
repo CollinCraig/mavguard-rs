@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<!--
+  Source for docs/assets/mavguard-preview.png. Every number comes from
+  verification/bench_guard_20261216_windows.txt (four full runs; ranges are
+  the lowest and highest run). Render at 1400x720, 2x scale:
+
+    chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 \
+      --window-size=1400,720 --screenshot=docs/assets/mavguard-preview.png \
+      docs/assets/mavguard-preview.html
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>mavguard-rs preview</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1400px; height: 720px; overflow: hidden; }
+  body {
+    background: #0b0b0b;
+    color: #e8e8e8;
+    font-family: "Segoe UI", "Inter", system-ui, sans-serif;
+    padding: 34px 36px 0;
+  }
+  .mono { font-family: "Cascadia Mono", "Consolas", monospace; }
+  .muted { color: #a3a3a3; }
+  .dim { color: #7a7a7a; }
+
+  header { display: flex; justify-content: space-between; align-items: flex-start; }
+  h1 { font-size: 36px; font-weight: 700; letter-spacing: -0.3px; }
+  .sub { margin-top: 6px; font-size: 16px; color: #b5b5b5; }
+  .cmd { margin-top: 8px; font-size: 13.5px; color: #8fb8ff; }
+
+  .verdict {
+    display: flex; align-items: center; gap: 16px;
+    background: #161616; border: 1px solid #2e2e2e; border-radius: 12px;
+    padding: 12px 22px 12px 18px;
+  }
+  .verdict .tick { color: #22c55e; font-size: 34px; font-weight: 700; line-height: 1; }
+  .label { font-size: 11.5px; letter-spacing: 1.4px; text-transform: uppercase; color: #a3a3a3; }
+  .verdict .big { font-size: 28px; font-weight: 700; line-height: 1.1; }
+  .verdict .note { font-size: 12.5px; color: #a3a3a3; white-space: nowrap; }
+
+  hr { border: 0; border-top: 1px solid #262626; margin: 22px 0 22px; }
+
+  .card {
+    background: #171717; border: 1px solid #2c2c2c; border-radius: 12px;
+    position: relative; overflow: hidden;
+  }
+  .card::before {
+    content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px;
+    background: var(--accent, #3a3a3a);
+  }
+  .red { --accent: #ef4444; }
+  .green { --accent: #22c55e; }
+  .blue { --accent: #3b82f6; }
+  .amber { --accent: #f59e0b; }
+
+  .flow { display: grid; grid-template-columns: 250px 40px 1fr 40px 250px; align-items: stretch; }
+  .flow .card { padding: 18px 18px 16px; }
+  .arrow { display: flex; align-items: center; justify-content: center; color: #6b6b6b; font-size: 22px; }
+  .node-title { font-size: 21px; font-weight: 700; margin: 6px 0 8px; }
+  .node-list { font-size: 13.5px; color: #b5b5b5; line-height: 1.6; }
+
+  .guard-head { display: flex; justify-content: space-between; align-items: baseline; }
+  .stages { font-size: 12.5px; color: #9a9a9a; }
+  .rows { margin-top: 8px; }
+  .row {
+    display: grid; grid-template-columns: 1fr 112px; align-items: center;
+    padding: 7px 0; border-top: 1px solid #262626; font-size: 13.5px;
+  }
+  .row:first-child { border-top: 0; }
+  .row .mono { font-size: 12.5px; color: #d4d4d4; }
+  .pill {
+    justify-self: end; font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px;
+    border-radius: 999px; padding: 3px 10px; border: 1px solid; white-space: nowrap;
+  }
+  .p-red { color: #f87171; border-color: #7f1d1d; background: #1f1111; }
+  .p-amber { color: #fbbf24; border-color: #78350f; background: #1f1709; }
+  .p-green { color: #4ade80; border-color: #14532d; background: #0f1d13; }
+
+  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 22px; }
+  .stats .card { padding: 16px 18px 14px; }
+  .value { font-size: 30px; font-weight: 700; margin: 6px 0 4px; letter-spacing: -0.3px; }
+  .value small { font-size: 15px; font-weight: 600; color: #b5b5b5; letter-spacing: 0; }
+  .detail { font-size: 13px; color: #a3a3a3; line-height: 1.45; }
+  .detail b { color: #e8e8e8; font-weight: 600; }
+
+  footer {
+    margin-top: 20px; font-size: 12px; line-height: 1.5; color: #8a8a8a;
+  }
+  footer .mono { font-size: 11.5px; color: #a3a3a3; }
+</style>
+</head>
+<body>
+  <header>
+    <div>
+      <h1>mavguard-rs</h1>
+      <div class="sub">MAVLink v2 safety supervisor between untrusted companion software and an ArduCopter flight controller.</div>
+      <div class="cmd mono">$ cargo run --release --example bench_guard</div>
+    </div>
+    <div class="verdict">
+      <div class="tick">&#10003;</div>
+      <div>
+        <div class="label">Adversarial corpus</div>
+        <div class="big">PASS</div>
+        <div class="note">every invariant held, 4 of 4 runs</div>
+      </div>
+    </div>
+  </header>
+
+  <hr>
+
+  <section class="flow">
+    <div class="card red">
+      <div class="label">Untrusted</div>
+      <div class="node-title">Companion</div>
+      <div class="node-list">autonomy stack<br>agent tools<br>field console<br><span class="dim">TCP or UDP, loopback</span></div>
+    </div>
+    <div class="arrow">&#10140;</div>
+    <div class="card blue">
+      <div class="guard-head">
+        <div>
+          <div class="label">Safety envelope</div>
+          <div class="node-title">mavguard-rs</div>
+        </div>
+        <div class="stages">parse + CRC &rarr; supervisor &rarr; policy &rarr; audit</div>
+      </div>
+      <div class="rows">
+        <div class="row"><span>Position target 110 m to 5 km out <span class="dim">(fence 100 m)</span></span><span class="pill p-red">DROPPED</span></div>
+        <div class="row"><span>Velocity or yaw rate over a limit <span class="dim">(5 m/s, 1 rad/s)</span></span><span class="pill p-amber">CLAMPED</span></div>
+        <div class="row"><span>Forced arm or disarm, fence disable, motor test</span><span class="pill p-red">ACK DENIED</span></div>
+        <div class="row"><span><span class="mono">PARAM_SET</span> <span class="mono">FENCE_ENABLE</span>, <span class="mono">FS_THR_ENABLE</span></span><span class="pill p-red">REFUSED</span></div>
+        <div class="row"><span>In-limit setpoint</span><span class="pill p-green">FORWARDED</span></div>
+      </div>
+    </div>
+    <div class="arrow">&#10140;</div>
+    <div class="card green">
+      <div class="label">Trusted</div>
+      <div class="node-title">Flight controller</div>
+      <div class="node-list">ArduCopter<br>Pixhawk 6C<br>telemetry back unchanged<br><span class="dim">serial, TCP or UDP</span></div>
+    </div>
+  </section>
+
+  <section class="stats">
+    <div class="card green">
+      <div class="label">Attack frames</div>
+      <div class="value">90,000 <small>sent</small></div>
+      <div class="detail"><b>0 reached the flight controller.</b> 9 attack classes, 10,000 frames each, fixed seed.</div>
+    </div>
+    <div class="card green">
+      <div class="label">Valid frames between attacks</div>
+      <div class="value">80,000 <small>forwarded</small></div>
+      <div class="detail"><b>Byte for byte</b>, 0 dropped or altered.</div>
+    </div>
+    <div class="card blue">
+      <div class="label">Decision, in process</div>
+      <div class="value">0.3 to 0.8 <small>&micro;s p50</small></div>
+      <div class="detail">p99 0.6 to 2.5 &micro;s. Bytes in to bytes out, forward, clamp or deny. No sockets.</div>
+    </div>
+    <div class="card amber">
+      <div class="label">Through the daemon</div>
+      <div class="value">108 to 115 <small>&micro;s p50</small></div>
+      <div class="detail">p99 250 to 274 &micro;s, loopback TCP socket to socket. 0 of 40,000 lost.</div>
+    </div>
+  </section>
+
+  <footer>
+    Ranges are the lowest and highest of 4 runs on 2026-12-16: AMD Ryzen 9 5900X, Windows 11, Rust 1.100.1, release build, desktop running other work.
+    Timings use <span class="mono">NullSink</span>: audit records are built then dropped, so no audit writer thread and no disk&nbsp;I/O.
+    The corpus sets <span class="mono">coalesce_window_ms</span> to 0 (shipped: 1000). Software on one desktop, not flight data.
+    Transcript: <span class="mono">verification/bench_guard_20261216_windows.txt</span>
+  </footer>
+</body>
+</html>
