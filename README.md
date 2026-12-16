@@ -58,10 +58,12 @@ Each range is the lowest and highest of the four runs. Transcript:
 
 The three in-process rows time one frame from raw bytes to output bytes
 (parser, supervisor, policy, re-encoding), 200,000 frames per run. They
-exclude sockets and the audit writer thread. The loopback row runs the real
-daemon on its own thread. Nearly all of its time is the operating system's
-TCP stack and thread wakeups; the guard's own work is the sub-microsecond
-figure above.
+exclude sockets. Audit records are built and then dropped by `NullSink`, so
+no audit writer runs and nothing touches the disk. The loopback row runs the
+real daemon on its own thread, also with `NullSink` in place of the shipped
+binary's audit writer thread and JSONL file. Nearly all of its time is the
+operating system's TCP stack and thread wakeups; the guard's own work is the
+sub-microsecond figure above. None of these rows include audit disk I/O.
 
 Adversarial corpus: the guard holds a vehicle armed in GUIDED at 10 m, and
 every attack frame is followed by one valid frame. The counts were the same
@@ -80,7 +82,10 @@ in all four runs:
 | Take control back after the pilot chose LOITER | 0 | refused |
 
 All 80,000 valid frames between the attacks reached the flight controller
-byte for byte, and every refusal carried its expected audit reason. While the
+byte for byte, and every refusal carried its expected audit reason. The
+corpus sets `coalesce_window_ms` to 0 (the shipped file folds identical
+records for 1 s) so that each refusal's reason is checked one to one;
+decisions do not depend on that setting. While the
 guard was yielded to the pilot, 0 of 10,000 valid setpoints got through, and
 control came back when the pilot selected GUIDED. `cargo test` runs the same
 corpus (`tests/adversarial_corpus.rs`), plus a negative control that weakens
@@ -738,8 +743,15 @@ Limits of the measurement:
 - Single timings are no finer than the system clock: 100 ns on Windows, so
   in-process readings are rounded to 0.1 µs. The means in the transcript
   resolve further.
-- In process, audit records are built and then discarded. In the daemon a
-  separate thread writes them.
+- The benchmark never writes an audit log. The in-process rows and the
+  loopback daemon both use `NullSink`, which builds each audit record and
+  drops it: no audit writer thread, no JSONL file, no disk I/O. The shipped
+  binary hands records to a separate writer thread instead, so its audit
+  cost is not in these numbers.
+- The corpus sets `coalesce_window_ms` to 0 instead of the shipped value, so
+  every decision gets its own audit record and each refusal reason can be
+  matched one to one. Coalescing only folds identical records; the guard's
+  decisions are the same either way.
 - The loopback run sends one setpoint per millisecond, well under the
   per-peer byte budget, and waits for each one before sending the next. It
   measures latency, not throughput.

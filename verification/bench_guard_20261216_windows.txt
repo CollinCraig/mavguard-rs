@@ -7,6 +7,10 @@ load: the desktop was running other work during these runs. Total CPU load sampl
 config: config/x500_v2.toml as shipped
 source: branch feat/showcase-and-stress-bench, the tree of the commit that adds this file
 
+audit: sections 2 and 3 use NullSink (records built then dropped, no audit writer, no disk I/O);
+       section 4 sets coalesce_window_ms to 0 (shipped: 1000) so each refusal reason is checked one to one.
+       These runs predate the "audit:" lines the benchmark now prints; the code measured is otherwise the same.
+
 Everything below a "## run" line is the program's output, unedited.
 Correctness counts are deterministic and identical in every run. Timings vary with load.
 

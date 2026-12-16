@@ -297,6 +297,15 @@ fn loopback(samples: usize, seed: u64) -> Result<Loopback, String> {
     result
 }
 
+/// Most warm-up setpoints that may miss their 50 ms window before the
+/// loopback run fails. A few miss while the daemon first sees the vehicle and
+/// companion heartbeats.
+const WARMUP_MAX_MISSES: u32 = 20;
+
+/// Longest the loopback warm-up may take. The full run's 1,000 warm-up
+/// setpoints at 1 kHz take about a second.
+const WARMUP_DEADLINE: Duration = Duration::from_secs(10);
+
 async fn drive_loopback(
     fc_listener: std::net::TcpListener,
     comp_addr: std::net::SocketAddr,
@@ -339,6 +348,10 @@ async fn drive_loopback(
     let mut lost = 0u64;
     let warmup = (samples / 10).max(200);
     let mut warm = 0;
+    // Warm-up is bounded too: a daemon that never starts forwarding must
+    // end the run with an error, not retry forever.
+    let mut warm_misses = 0u32;
+    let warm_deadline = Instant::now() + WARMUP_DEADLINE;
     let mut marker = 0u32;
     let mut last_housekeeping: Option<Instant> = None;
     let mut next_send = Instant::now();
@@ -425,9 +438,22 @@ async fn drive_loopback(
                 Err(_) => break None,
             }
         };
+        if warming && Instant::now() > warm_deadline {
+            return Err(format!(
+                "warm-up did not finish within {} s ({warm} of {warmup} warm-up setpoints arrived)",
+                WARMUP_DEADLINE.as_secs()
+            ));
+        }
         match (warming, arrived) {
             (true, Some(_)) => warm += 1,
-            (true, None) => {}
+            (true, None) => {
+                warm_misses += 1;
+                if warm_misses > WARMUP_MAX_MISSES {
+                    return Err(format!(
+                        "warm-up failed: {warm_misses} setpoints did not reach the flight controller within 50 ms ({warm} of {warmup} warm-up setpoints arrived)"
+                    ));
+                }
+            }
             (false, Some(dt)) => ns.push(dt.as_nanos() as u64),
             (false, None) => {
                 lost += 1;
@@ -526,6 +552,9 @@ fn main() -> ExitCode {
         opts.latency_samples / 10
     );
     println!(
+        "   audit: records are built, then discarded by NullSink (no audit writer, no disk I/O)"
+    );
+    println!(
         "   {:<44} {:>9} {:>9} {:>9} {:>9} {:>9}",
         "", "mean", "p50", "p99", "p99.9", "max"
     );
@@ -561,6 +590,9 @@ fn main() -> ExitCode {
         "   {} valid setpoints at 1 kHz after warm-up, daemon on its own thread",
         opts.loopback_samples
     );
+    println!(
+        "   audit: the daemon is given NullSink (no audit writer thread, no disk I/O), unlike the shipped binary"
+    );
     match loopback(opts.loopback_samples, opts.seed) {
         Ok(l) => {
             let n = l.ns.len();
@@ -584,6 +616,10 @@ fn main() -> ExitCode {
 
     // 4. Adversarial corpus.
     println!("\n4. Adversarial corpus: each attack frame followed by one valid frame");
+    println!(
+        "   audit: coalesce_window_ms set to 0 (shipped: {}), so each refusal reason is checked one to one",
+        cfg.guard.coalesce_window_ms
+    );
     let t = Instant::now();
     let report = corpus::run(opts.per_class, opts.seed);
     print!("{}", report.render());
