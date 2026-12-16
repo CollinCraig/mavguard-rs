@@ -357,6 +357,16 @@ async fn drive_loopback(
     let mut next_send = Instant::now();
 
     while ns.len() < samples {
+        let warming = warm < warmup;
+        let warm_timeout_err = || {
+            format!(
+                "warm-up did not finish within {} s ({warm} of {warmup} warm-up setpoints arrived)",
+                WARMUP_DEADLINE.as_secs()
+            )
+        };
+        if warming && Instant::now() >= warm_deadline {
+            return Err(warm_timeout_err());
+        }
         // Autopilot heartbeat and position, companion heartbeat: every 50 ms.
         if last_housekeeping.is_none_or(|t| t.elapsed() >= Duration::from_millis(50)) {
             last_housekeeping = Some(Instant::now());
@@ -382,7 +392,14 @@ async fn drive_loopback(
             };
             let mut fc_out = frame_bytes((1, 1), id::HEARTBEAT, &hb.encode());
             fc_out.extend(frame_bytes((1, 1), id::GLOBAL_POSITION_INT, &gpi.encode()));
-            fc_wr.write_all(&fc_out).await.map_err(|x| e(&x))?;
+            if warming {
+                tokio::time::timeout_at(warm_deadline.into(), fc_wr.write_all(&fc_out))
+                    .await
+                    .map_err(|_| warm_timeout_err())?
+                    .map_err(|x| e(&x))?;
+            } else {
+                fc_wr.write_all(&fc_out).await.map_err(|x| e(&x))?;
+            }
             let chb = Heartbeat {
                 custom_mode: 0,
                 mav_type: 18,
@@ -392,11 +409,21 @@ async fn drive_loopback(
                 mavlink_version: 3,
             };
             let c = frame_bytes(COMPANION, id::HEARTBEAT, &chb.encode());
-            comp_wr.write_all(&c).await.map_err(|x| e(&x))?;
+            if warming {
+                tokio::time::timeout_at(warm_deadline.into(), comp_wr.write_all(&c))
+                    .await
+                    .map_err(|_| warm_timeout_err())?
+                    .map_err(|x| e(&x))?;
+            } else {
+                comp_wr.write_all(&c).await.map_err(|x| e(&x))?;
+            }
         }
         // 1 kHz pacing. A spin with yields: tokio's timer is too coarse on
         // some platforms for a 1 ms period.
         while Instant::now() < next_send {
+            if warming && Instant::now() >= warm_deadline {
+                return Err(warm_timeout_err());
+            }
             tokio::task::yield_now().await;
         }
         next_send = (next_send + Duration::from_millis(1)).max(Instant::now());
@@ -410,10 +437,20 @@ async fn drive_loopback(
             marker,
         );
         let bytes = frame_bytes(COMPANION, id::SET_POSITION_TARGET_LOCAL_NED, &sp);
-        let warming = warm < warmup;
         let t0 = Instant::now();
-        comp_wr.write_all(&bytes).await.map_err(|x| e(&x))?;
-        let deadline = t0 + Duration::from_millis(if warming { 50 } else { 1000 });
+        if warming {
+            tokio::time::timeout_at(warm_deadline.into(), comp_wr.write_all(&bytes))
+                .await
+                .map_err(|_| warm_timeout_err())?
+                .map_err(|x| e(&x))?;
+        } else {
+            comp_wr.write_all(&bytes).await.map_err(|x| e(&x))?;
+        }
+        let deadline = if warming {
+            (t0 + Duration::from_millis(50)).min(warm_deadline)
+        } else {
+            t0 + Duration::from_millis(1000)
+        };
         let arrived = loop {
             let read = tokio::time::timeout_at(deadline.into(), fc_rd.read(&mut buf)).await;
             match read {
@@ -438,17 +475,14 @@ async fn drive_loopback(
                 Err(_) => break None,
             }
         };
-        if warming && Instant::now() > warm_deadline {
-            return Err(format!(
-                "warm-up did not finish within {} s ({warm} of {warmup} warm-up setpoints arrived)",
-                WARMUP_DEADLINE.as_secs()
-            ));
+        if warming && Instant::now() >= warm_deadline {
+            return Err(warm_timeout_err());
         }
         match (warming, arrived) {
             (true, Some(_)) => warm += 1,
             (true, None) => {
                 warm_misses += 1;
-                if warm_misses > WARMUP_MAX_MISSES {
+                if warm_misses >= WARMUP_MAX_MISSES {
                     return Err(format!(
                         "warm-up failed: {warm_misses} setpoints did not reach the flight controller within 50 ms ({warm} of {warmup} warm-up setpoints arrived)"
                     ));
