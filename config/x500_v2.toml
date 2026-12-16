@@ -178,7 +178,7 @@ companion_compid = 191
 # rely on SRx_ parameters or on a companion requesting them.
 request_streams = true
 position_rate_hz = 10   # GLOBAL_POSITION_INT and LOCAL_POSITION_NED
-heartbeat_rate_hz = 5   # pilot override seen within 200 ms of the mode change
+heartbeat_rate_hz = 5   # pilot override seen within ~200 ms assuming uninterrupted heartbeats
 
 [audit]
 dir = "/var/log/mavguard"

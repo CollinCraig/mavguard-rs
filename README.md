@@ -87,8 +87,8 @@ flight termination, motor test and others) can never be allowlisted at all.
 Refused commands get a normal `COMMAND_ACK` with `MAV_RESULT_DENIED`, so
 companion software sees a refusal instead of a timeout.
 
-The guard follows the autopilot's heartbeat. The moment the pilot picks a mode
-other than GUIDED, it yields and refuses every companion control request,
+The guard follows the autopilot's heartbeat. As soon as a fresh heartbeat shows
+a mode other than GUIDED, it yields and refuses every companion control request,
 including a request to go back to GUIDED. Only the pilot or a ground station
 can hand control back. If the autopilot's heartbeat goes quiet for more than
 500 ms (`vehicle_state_timeout_ms`), companion control is refused until it
