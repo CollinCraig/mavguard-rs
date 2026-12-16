@@ -123,6 +123,19 @@ fn print_summary(cfg: &Config) {
     );
     println!("  allowed commands   {:?}", c.allow);
     println!("  allowed modes      {:?}", c.allowed_modes);
+    println!(
+        "  companion arming   {}",
+        if !c
+            .allow
+            .contains(&mavguard::policy::cmd::COMPONENT_ARM_DISARM)
+        {
+            "arm and disarm refused"
+        } else if c.allow_arm {
+            "arm and disarm"
+        } else {
+            "disarm only, arming is left to the pilot"
+        }
+    );
     println!("  allow PARAM_SET    {}", c.allow_param_set);
     println!(
         "  watchdog           {} ms -> mode {}",

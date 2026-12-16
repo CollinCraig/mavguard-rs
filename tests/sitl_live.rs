@@ -647,6 +647,8 @@ max_yaw_rate_rad_s = 1.0
 [commands]
 allow = ["COMPONENT_ARM_DISARM", "NAV_TAKEOFF", "NAV_LAND", "NAV_RETURN_TO_LAUNCH",
          "DO_SET_MODE", "CONDITION_YAW", "REQUEST_MESSAGE", "SET_MESSAGE_INTERVAL"]
+# The test flies the vehicle as the companion, so it arms through the guard.
+allow_arm = true
 
 [watchdog]
 companion_heartbeat_timeout_ms = {WATCHDOG_MS}

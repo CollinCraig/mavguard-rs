@@ -1580,6 +1580,10 @@ pub(crate) mod tests {
     }
 
     fn expect_denied_ack(out: &[Output], command: u16) {
+        expect_denied_ack_to(out, command, COMP);
+    }
+
+    fn expect_denied_ack_to(out: &[Output], command: u16, requester: (u8, u8)) {
         assert!(
             to_fc(out).is_empty(),
             "denied command must not reach the autopilot"
@@ -1597,7 +1601,7 @@ pub(crate) mod tests {
         let ack = CommandAck::decode(&f.payload_padded());
         assert_eq!(ack.command, command);
         assert_eq!(ack.result, mav_result::DENIED);
-        assert_eq!((ack.target_system, ack.target_component), COMP);
+        assert_eq!((ack.target_system, ack.target_component), requester);
     }
 
     // ---- flight controller to companion ----------------------------------
@@ -3315,6 +3319,36 @@ pub(crate) mod tests {
         // Silent since t=0 with a 500 ms timeout: the first tick past it.
         assert_eq!(tripped_at, Some(520));
         assert_eq!(r.events(Kind::WatchdogTrip).len(), 1);
+    }
+
+    /// L1: with the shipped configuration a companion arm request is refused
+    /// with a COMMAND_ACK, while a normal disarm is forwarded unchanged.
+    #[test]
+    fn l1_shipped_config_refuses_companion_arm_but_forwards_disarm() {
+        let mut r = Rig::shipped();
+        r.refresh();
+        r.fc(id::HEARTBEAT, &hb(4, false).encode());
+        assert_eq!(r.guard.state(), State::Active);
+        let out = r.companion(
+            id::COMMAND_LONG,
+            &command_long(
+                cmd::COMPONENT_ARM_DISARM,
+                [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+        );
+        expect_denied_ack_to(&out, cmd::COMPONENT_ARM_DISARM, r.comp);
+        assert_eq!(r.last_event().reason, "arm_not_allowed");
+        let out = r.companion(
+            id::COMMAND_LONG,
+            &command_long(
+                cmd::COMPONENT_ARM_DISARM,
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ),
+        );
+        let fwd = to_fc(&out);
+        assert_eq!(fwd.len(), 1);
+        let c = CommandLong::decode(&fwd[0].payload_padded());
+        assert_eq!((c.command, c.params[0]), (cmd::COMPONENT_ARM_DISARM, 0.0));
     }
 
     // ---- MG-9: fallback home after a heartbeat gap -----------------------------

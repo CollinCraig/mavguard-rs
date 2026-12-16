@@ -442,6 +442,10 @@ pub struct CommandRules {
     pub allow: Vec<u16>,
     /// Custom modes a companion may request with DO_SET_MODE.
     pub allowed_modes: Vec<u32>,
+    /// Whether an allowlisted COMPONENT_ARM_DISARM may arm (param1 = 1).
+    /// When false only a normal disarm is forwarded, so arming is left to
+    /// the pilot's RC switch.
+    pub allow_arm: bool,
     /// Whether PARAM_SET is forwarded at all.
     pub allow_param_set: bool,
     /// When non-empty, the only parameter names PARAM_SET may touch.
@@ -1429,6 +1433,14 @@ impl PolicyEngine {
                         ),
                     );
                 }
+                // A normal disarm stays available: ArduCopter refuses it in
+                // flight unless forced, and the forced form is refused above.
+                if p[0] == 1.0 && !self.cfg.commands.allow_arm {
+                    return d(
+                        "arm_not_allowed",
+                        "arming is left to the pilot (allow_arm = false)".into(),
+                    );
+                }
                 CommandVerdict::Allow
             }
             cmd::SET_MESSAGE_INTERVAL => {
@@ -1533,6 +1545,7 @@ pub(crate) mod tests {
             commands: CommandRules {
                 allow: vec![22, 21, 20, 176, 115, 512, 511],
                 allowed_modes: vec![5, 6, 9, 17],
+                allow_arm: false,
                 allow_param_set: false,
                 param_allowlist: vec![],
                 passthrough_msg_ids: DEFAULT_PASSTHROUGH.to_vec(),
@@ -2509,6 +2522,7 @@ pub(crate) mod tests {
     fn forced_arm_and_disarm_are_denied() {
         let mut cfg = test_config();
         cfg.commands.allow.push(400);
+        cfg.commands.allow_arm = true;
         let e = PolicyEngine::new(cfg);
         let arm = |p1: f32, p2: f32| {
             let mut p = [0.0f32; 7];
@@ -2522,6 +2536,29 @@ pub(crate) mod tests {
         assert_eq!(cmd_denied(arm(0.0, 21196.0)), "forced_arm_disarm");
         assert_eq!(cmd_denied(arm(2.0, 0.0)), "invalid_arm_request");
         assert_eq!(e.classify_command(400), Ok(CommandClass::Control));
+    }
+
+    /// L1: with COMPONENT_ARM_DISARM allowlisted and allow_arm off, a
+    /// companion may disarm but not arm. Forced requests and malformed
+    /// param1 keep their own reason codes.
+    #[test]
+    fn l1_arming_is_refused_unless_allow_arm_but_disarm_passes() {
+        let mut cfg = test_config();
+        cfg.commands.allow.push(400);
+        assert!(!cfg.commands.allow_arm);
+        let e = PolicyEngine::new(cfg);
+        let arm = |p1: f32, p2: f32| {
+            let mut p = [0.0f32; 7];
+            p[0] = p1;
+            p[1] = p2;
+            e.evaluate_command(&req(400, p), 0)
+        };
+        assert_eq!(cmd_denied(arm(1.0, 0.0)), "arm_not_allowed");
+        assert_eq!(arm(0.0, 0.0), CommandVerdict::Allow);
+        assert_eq!(cmd_denied(arm(1.0, 2989.0)), "forced_arm_disarm");
+        assert_eq!(cmd_denied(arm(0.0, 21196.0)), "forced_arm_disarm");
+        assert_eq!(cmd_denied(arm(0.5, 0.0)), "invalid_arm_request");
+        assert_eq!(cmd_denied(arm(f32::NAN, 0.0)), "invalid_arm_request");
     }
 
     #[test]

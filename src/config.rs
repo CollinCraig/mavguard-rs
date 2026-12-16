@@ -158,6 +158,7 @@ enum CommandRef {
 struct RawCommands {
     allow: Option<Vec<CommandRef>>,
     allowed_modes: Option<Vec<u32>>,
+    allow_arm: bool,
     allow_param_set: bool,
     param_allowlist: Vec<String>,
     passthrough_msg_ids: Option<Vec<u32>>,
@@ -447,6 +448,9 @@ impl Config {
         if !c.allow_param_set && !c.param_allowlist.is_empty() {
             return err("[commands] param_allowlist is set but allow_param_set is false");
         }
+        if c.allow_arm && !allow.contains(&cmd::COMPONENT_ARM_DISARM) {
+            return err("[commands] allow_arm is true but COMPONENT_ARM_DISARM is not in allow");
+        }
 
         // ---- watchdog -----------------------------------------------------
         let w = &raw.watchdog;
@@ -581,6 +585,7 @@ impl Config {
                             .allowed_modes
                             .clone()
                             .unwrap_or_else(|| DEFAULT_ALLOWED_MODES.to_vec()),
+                        allow_arm: c.allow_arm,
                         allow_param_set: c.allow_param_set,
                         param_allowlist: c.param_allowlist.clone(),
                         passthrough_msg_ids: passthrough,
@@ -678,6 +683,7 @@ dir = "audit"
         assert_eq!(g.gcs_sysid, 255);
         assert!(!g.allow_broadcast_component);
         assert!(!g.policy.commands.allow_param_set);
+        assert!(!g.policy.commands.allow_arm);
         assert!(g.policy.limits.require_valid_telemetry);
         assert!(!g.policy.limits.allow_absolute_alt_frames);
         assert!(g.policy.limits.allow_position_targets);
@@ -717,12 +723,15 @@ dir = "audit"
         assert_eq!(c.guard.supervisor.vehicle_state_timeout_ms, 500);
         assert!(c.guard.request_streams);
         assert_eq!(c.guard.heartbeat_rate_hz, 5.0);
+        // A companion may disarm on the ground, but arming is left to the
+        // pilot's RC switch.
         assert!(c
             .guard
             .policy
             .commands
             .allow
             .contains(&cmd::COMPONENT_ARM_DISARM));
+        assert!(!c.guard.policy.commands.allow_arm);
         // Only the autonomy stack feeds the watchdog: system 1, component
         // 191, the WDG_SYSID and WDG_COMPID of companion_watchdog.lua.
         assert_eq!(c.guard.supervisor.companion_sysid, Some(1));
@@ -908,6 +917,17 @@ dir = "audit"
             c.guard.policy.commands.passthrough_msg_ids,
             DEFAULT_PASSTHROUGH
         );
+    }
+
+    /// L1: arming from the companion is off unless asked for, and asking for
+    /// it without the command on the allowlist is a mistake.
+    #[test]
+    fn l1_allow_arm_defaults_off_and_needs_the_command() {
+        let c = with("[commands]\nallow = [\"COMPONENT_ARM_DISARM\"]").unwrap();
+        assert!(!c.guard.policy.commands.allow_arm);
+        let c = with("[commands]\nallow = [\"COMPONENT_ARM_DISARM\"]\nallow_arm = true").unwrap();
+        assert!(c.guard.policy.commands.allow_arm);
+        assert!(error_of(with("[commands]\nallow_arm = true")).contains("allow_arm"));
     }
 
     #[test]

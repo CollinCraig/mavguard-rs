@@ -190,7 +190,7 @@ how to validate can be put on the allowlist:
 | `NAV_TAKEOFF` | altitude clamped to the window |
 | `NAV_LAND`, `NAV_RETURN_TO_LAUNCH` | none |
 | `DO_SET_MODE` | custom mode must be in `allowed_modes`, which can never contain `guided_mode` |
-| `COMPONENT_ARM_DISARM` | forced arm and forced disarm refused |
+| `COMPONENT_ARM_DISARM` | forced arm and forced disarm refused. Arming (param1 1) is refused with `arm_not_allowed` unless `allow_arm` is true, so with the default only a normal disarm is forwarded |
 | `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s`. Rate 0, which ArduPilot reads as "use the default slew rate", is replaced with the limit. Negative rates are refused |
 | `DO_CHANGE_SPEED` | clamped to the rate limits |
 | `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz or stopped |
@@ -479,6 +479,7 @@ mavguard does not authenticate clients.
 | --- | --- | --- |
 | `allow` | takeoff, land, RTL, set mode, yaw, request message, message interval | Allowlisted commands, by name or number. Arming is not in the default |
 | `allowed_modes` | `[5, 6, 9, 17]` | Modes `DO_SET_MODE` may select (LOITER, RTL, LAND, BRAKE). Must not contain `guided_mode` |
+| `allow_arm` | false | Let an allowlisted `COMPONENT_ARM_DISARM` arm. Off, the companion can disarm but arming is left to the pilot. Requires `COMPONENT_ARM_DISARM` in `allow`. The shipped configurations keep it off |
 | `allow_param_set` | false | Forward `PARAM_SET` |
 | `param_allowlist` | `[]` | If not empty, the only parameters `PARAM_SET` may touch |
 | `passthrough_msg_ids` | `[4, 20, 21, 40, 43, 47, 51, 111]` | Message ids forwarded without inspection (ping, parameter and mission read, timesync) |

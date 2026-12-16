@@ -18,7 +18,8 @@ It stops a companion from:
 - commanding a target outside the altitude window or geofence cylinder, or a
   speed, climb, descent or yaw rate over its limit
 - sending dangerous commands: fence disable, servo and relay output, reboot,
-  flight termination, motor test, forced arming
+  flight termination, motor test, forced arming, and in the shipped config any
+  arming at all (the pilot's RC switch arms, the companion may only disarm)
 - writing parameters, uploading missions, overriding RC, or sending anything
   the guard doesn't inspect or explicitly allow
 - taking control back after the pilot switches out of GUIDED

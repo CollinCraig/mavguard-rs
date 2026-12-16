@@ -84,7 +84,7 @@ velocity_horizon_s = 3.0
 # DO_SET_RELAY, PREFLIGHT_REBOOT_SHUTDOWN, DO_SET_HOME, DO_MOTOR_TEST,
 # DO_FLIGHTTERMINATION and others) are rejected at load time if listed here.
 allow = [
-    "COMPONENT_ARM_DISARM",   # normal arm and disarm only, never forced
+    "COMPONENT_ARM_DISARM",   # normal disarm only (see allow_arm), never forced
     "NAV_TAKEOFF",            # altitude clamped to [min_alt_m, max_alt_m]
     "NAV_LAND",
     "NAV_RETURN_TO_LAUNCH",
@@ -100,6 +100,14 @@ allow = [
 # request it would be able to undo a pilot mode switch or a failsafe. Only
 # the pilot or ground station puts the vehicle into GUIDED.
 allowed_modes = [5, 6, 9, 17]
+
+# COMPONENT_ARM_DISARM above forwards a normal disarm only. Arming from the
+# companion is refused (arm_not_allowed), so the pilot's RC arm switch is the
+# only way to arm during bench work and first flights. Disarm stays: the
+# companion can stop the motors after a landing, ArduCopter refuses a normal
+# disarm in flight, and the forced form is always refused. Set to true to let
+# the companion arm as well.
+allow_arm = false
 
 # Parameter writes from the companion side are refused.
 allow_param_set = false
