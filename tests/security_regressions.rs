@@ -14,7 +14,7 @@ use mavguard::daemon::Daemon;
 use mavguard::guard::{Guard, Output};
 use mavguard::mavlink_v2::{encode, Frame, Header, Parser};
 use mavguard::messages::*;
-use mavguard::policy::{fence_velocity, PolicyEngine, Verdict};
+use mavguard::policy::{fence_velocity, HomeSource, PolicyEngine, Verdict};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -743,4 +743,92 @@ fn mg9_fallback_home_stays_put_across_a_heartbeat_gap() {
         .filter(|e| e.reason == "home_fallback_latched")
         .count();
     assert_eq!(latched, 2, "startup fix and the observed arming only");
+}
+
+/// MG-9 follow-up (Astra review of the MG-9 fix): the autopilot was declared
+/// lost only by the periodic tick. A recovery heartbeat that reached the
+/// guard before the next tick was compared with the last pre-gap heartbeat,
+/// so a vehicle that armed and flew off during the gap was taken for an
+/// observed arming and the fallback home was latched at the in-flight
+/// position. Runs both orders: tick before the recovery heartbeat, and the
+/// recovery heartbeat with no tick at all since the gap began.
+#[test]
+fn mg9_arming_during_a_gap_never_moves_fallback_home_in_either_event_order() {
+    for tick_first in [true, false] {
+        let c = std_config();
+        let sink = MemorySink::new();
+        let audit: Box<dyn AuditSink> = Box::new(sink.clone());
+        let mut g = Guard::new(c.guard.clone(), audit, 0);
+        let mut out = Vec::new();
+        let hb = |sys: u8, comp: u8, payload: &[u8]| frame(sys, comp, id::HEARTBEAT, payload);
+        // Disarmed in GUIDED at home, no HOME_POSITION from the autopilot:
+        // the first fix becomes the fallback home.
+        g.on_fc_frame(
+            frame(1, 1, id::GLOBAL_POSITION_INT, &gpi_north(0.0, 0)),
+            0,
+            &mut out,
+        );
+        g.on_companion_frame(
+            7,
+            hb(COMPANION.0, COMPANION.1, &companion_heartbeat()),
+            0,
+            &mut out,
+        );
+        g.on_fc_frame(hb(1, 1, &vehicle_heartbeat(4, false)), 0, &mut out);
+        assert_eq!(g.state().as_str(), "ACTIVE");
+        // The autopilot heartbeat goes silent for 3.5 s (timeout 3 s). During
+        // the silence the vehicle arms and flies 60 m north; position
+        // telemetry still gets through.
+        g.on_fc_frame(
+            frame(1, 1, id::GLOBAL_POSITION_INT, &gpi_north(60.0, 0)),
+            3400,
+            &mut out,
+        );
+        g.on_companion_frame(
+            7,
+            hb(COMPANION.0, COMPANION.1, &companion_heartbeat()),
+            3400,
+            &mut out,
+        );
+        if tick_first {
+            g.on_tick(3450, &mut out);
+            assert_eq!(g.state().as_str(), "AWAITING_VEHICLE");
+        } else {
+            // No tick since the last heartbeat: the guard still holds the
+            // pre-gap state until the recovery heartbeat itself is judged.
+            assert_eq!(g.state().as_str(), "ACTIVE");
+        }
+        g.on_fc_frame(hb(1, 1, &vehicle_heartbeat(4, true)), 3500, &mut out);
+
+        let order = if tick_first {
+            "tick first"
+        } else {
+            "heartbeat first"
+        };
+        let home = g.policy().home().expect("home");
+        assert_eq!(home.source, HomeSource::StartupFix, "{order}");
+        let d = g.policy().distance_from_home_m(3500).unwrap();
+        assert!(
+            (d - 60.0).abs() < 0.2,
+            "{order}: fence center moved, {d} m from home"
+        );
+        let events = sink.events();
+        let latched = events
+            .iter()
+            .filter(|e| e.reason == "home_fallback_latched")
+            .count();
+        assert_eq!(latched, 1, "{order}: only the startup fix may latch home");
+        let armed: Vec<_> = events
+            .iter()
+            .filter(|e| e.reason == "vehicle_armed")
+            .collect();
+        assert_eq!(armed.len(), 1, "{order}");
+        assert_eq!(armed[0].detail["transition_observed"], false, "{order}");
+        let lost = events
+            .iter()
+            .filter(|e| e.reason == "vehicle_heartbeat_lost")
+            .count();
+        assert_eq!(lost, 1, "{order}: the gap is audited exactly once");
+        assert_eq!(g.state().as_str(), "ACTIVE", "{order}");
+    }
 }

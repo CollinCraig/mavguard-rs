@@ -266,6 +266,12 @@ impl Supervisor {
     /// Only heartbeats from the configured autopilot system and component are
     /// used. Heartbeats of ground stations, gimbals or companions that the
     /// autopilot routes onto this link can therefore not spoof vehicle state.
+    ///
+    /// A heartbeat that ends a silence longer than the vehicle heartbeat
+    /// timeout is a recovery, whether or not [`Supervisor::tick`] ran during
+    /// the silence: the vehicle is declared lost first, so an arming that
+    /// happened during the silence is reported as [`Event::ArmedUnobserved`],
+    /// never as an observed [`Event::Armed`].
     pub fn on_vehicle_heartbeat(
         &mut self,
         sysid: u8,
@@ -280,6 +286,9 @@ impl Supervisor {
         {
             return actions;
         }
+        // The previous heartbeat is judged against this heartbeat's own
+        // arrival time, not against whatever the last tick concluded.
+        self.expire_vehicle(now_ms, &mut actions);
         let prev = self.vehicle;
         let now = Vehicle {
             mode: hb.custom_mode,
@@ -290,6 +299,8 @@ impl Supervisor {
         let guided = now.mode == self.cfg.guided_mode;
 
         match prev {
+            // After expire_vehicle, a state other than AwaitingVehicle means
+            // the previous heartbeat was within the timeout of this one.
             Some(p) if self.state != State::AwaitingVehicle => {
                 if p.armed != now.armed {
                     actions.push(Action::Report(if now.armed {
@@ -382,17 +393,24 @@ impl Supervisor {
     /// Advance time. Call this at least every few tens of milliseconds.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Action> {
         let mut actions = Vec::new();
-        if let Some(v) = self.vehicle {
-            let silent = now_ms.saturating_sub(v.last_hb_ms);
-            if self.state != State::AwaitingVehicle
-                && silent > self.cfg.vehicle_heartbeat_timeout_ms
-            {
-                self.state = State::AwaitingVehicle;
-                actions.push(Action::Report(Event::VehicleLost { silent_ms: silent }));
-            }
-        }
+        self.expire_vehicle(now_ms, &mut actions);
         self.evaluate(now_ms, &mut actions);
         actions
+    }
+
+    /// Declare the autopilot lost once its newest heartbeat is older than the
+    /// timeout. Both [`Supervisor::tick`] and vehicle heartbeat ingestion run
+    /// this, so expiry never depends on whether a tick happened to fire
+    /// between two heartbeats.
+    fn expire_vehicle(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
+        let Some(v) = self.vehicle else {
+            return;
+        };
+        let silent = now_ms.saturating_sub(v.last_hb_ms);
+        if self.state != State::AwaitingVehicle && silent > self.cfg.vehicle_heartbeat_timeout_ms {
+            self.state = State::AwaitingVehicle;
+            actions.push(Action::Report(Event::VehicleLost { silent_ms: silent }));
+        }
     }
 
     fn fire(&mut self, now_ms: u64, attempt: u32, actions: &mut Vec<Action>) {
@@ -951,5 +969,57 @@ pub(crate) mod tests {
         s.on_companion_heartbeat(255, 190, 3200);
         let a = s.on_vehicle_heartbeat(1, 1, &hb(4, false), 3200);
         assert!(events(&a).contains(&&Event::Disarmed));
+    }
+
+    /// MG-9 follow-up: the vehicle was declared lost only in tick(), so a
+    /// recovery heartbeat that arrived before the next tick was compared
+    /// with the pre-gap heartbeat and an arming during the gap was reported
+    /// as observed. The outcome must not depend on the order of the two.
+    #[test]
+    fn mg9_gap_is_judged_by_the_heartbeat_itself_not_by_the_tick() {
+        let recover = |tick_first: bool, before_armed: bool, after_armed: bool| {
+            let mut s = Supervisor::new(test_config(), 0);
+            s.on_companion_heartbeat(255, 190, 0);
+            s.on_vehicle_heartbeat(1, 1, &hb(4, before_armed), 0);
+            s.on_companion_heartbeat(255, 190, 3500);
+            let mut a = Vec::new();
+            if tick_first {
+                a.extend(s.tick(3500));
+            }
+            a.extend(s.on_vehicle_heartbeat(1, 1, &hb(4, after_armed), 3500));
+            assert_eq!(s.state(), State::Active);
+            a
+        };
+        for (before, after) in [(false, true), (true, true), (true, false), (false, false)] {
+            let ticked = recover(true, before, after);
+            let unticked = recover(false, before, after);
+            assert_eq!(ticked, unticked, "before={before} after={after}");
+            let ev = events(&unticked);
+            assert_eq!(ev[0], &Event::VehicleLost { silent_ms: 3500 });
+            assert!(!ev.contains(&&Event::Armed), "{ev:?}");
+            assert_eq!(
+                ev.contains(&&Event::ArmedUnobserved),
+                !before && after,
+                "{ev:?}"
+            );
+            assert_eq!(ev.contains(&&Event::Disarmed), before && !after, "{ev:?}");
+        }
+
+        // A heartbeat exactly one timeout after the last is still on time,
+        // the same boundary tick() uses: the arming edge was observed.
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 0);
+        s.on_companion_heartbeat(255, 190, 3000);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3000);
+        assert_eq!(events(&a), vec![&Event::Armed]);
+        // One millisecond later it is a gap.
+        let mut s = Supervisor::new(test_config(), 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 0);
+        s.on_companion_heartbeat(255, 190, 3001);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3001);
+        assert!(events(&a).contains(&&Event::ArmedUnobserved));
+        assert!(!events(&a).contains(&&Event::Armed));
     }
 }
