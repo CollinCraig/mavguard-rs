@@ -129,6 +129,10 @@ fn print_summary(cfg: &Config) {
         s.companion_heartbeat_timeout_ms, s.fallback_mode
     );
     println!(
+        "  vehicle state      control refused after {} ms, vehicle lost after {} ms",
+        s.vehicle_state_timeout_ms, s.vehicle_heartbeat_timeout_ms
+    );
+    println!(
         "  audit              {} ({} files x {} bytes)",
         cfg.audit.dir.display(),
         cfg.audit.max_files,

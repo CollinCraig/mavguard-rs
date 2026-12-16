@@ -12,8 +12,9 @@
 //!    a pilot or failsafe mode back into the guided mode. Only the pilot can.
 //! 2. No companion frame that requests the guided mode is ever forwarded,
 //!    and nothing from a companion travels on the urgent lane.
-//! 3. A companion control frame is forwarded only while the guard is ACTIVE
-//!    and the companion heartbeat is fresh.
+//! 3. A companion control frame is forwarded only while the guard is ACTIVE,
+//!    the companion heartbeat is fresh and the newest autopilot heartbeat is
+//!    no older than `vehicle_state_timeout_ms`.
 //! 4. The guard is ACTIVE only while the newest autopilot heartbeat it has
 //!    seen reports the guided mode.
 //! 5. A companion frame never lifts YIELDED_TO_PILOT or AWAITING_VEHICLE, and
@@ -161,6 +162,7 @@ struct World {
     sink: MemorySink,
     guided: u32,
     companion_timeout_ms: u64,
+    vehicle_state_timeout_ms: u64,
     now: u64,
     /// True flight mode of the model autopilot.
     mode: u32,
@@ -169,6 +171,8 @@ struct World {
     /// Mode and arming in the newest heartbeat the guard has been given.
     reported: Option<(u32, bool)>,
     last_companion_hb: u64,
+    /// When the guard was last given an autopilot heartbeat.
+    last_vehicle_hb: Option<u64>,
     /// Companion control frames that reached the autopilot.
     control_forwarded: u64,
     /// Times the guard yielded to the pilot.
@@ -181,6 +185,7 @@ impl World {
         World {
             guided: cfg.supervisor.guided_mode,
             companion_timeout_ms: cfg.supervisor.companion_heartbeat_timeout_ms,
+            vehicle_state_timeout_ms: cfg.supervisor.vehicle_state_timeout_ms,
             guard: Guard::new(cfg, Box::new(sink.clone()), 0),
             sink,
             now: 0,
@@ -188,6 +193,7 @@ impl World {
             armed: false,
             reported: None,
             last_companion_hb: 0,
+            last_vehicle_hb: None,
             control_forwarded: 0,
             yields: 0,
         }
@@ -219,6 +225,9 @@ impl World {
         let overrides_before = self.overrides();
         let companion_fresh =
             self.now.saturating_sub(self.last_companion_hb) <= self.companion_timeout_ms;
+        let vehicle_fresh = self
+            .last_vehicle_hb
+            .is_some_and(|t| self.now - t <= self.vehicle_state_timeout_ms);
         let mut out = Vec::new();
 
         match op {
@@ -232,6 +241,7 @@ impl World {
             Op::VehicleHeartbeat => {
                 let hb = vehicle_heartbeat(self.mode, self.armed);
                 self.reported = Some((self.mode, self.armed));
+                self.last_vehicle_hb = Some(self.now);
                 self.fc(VEHICLE, id::HEARTBEAT, &hb, &mut out);
             }
             Op::Position => {
@@ -344,6 +354,10 @@ impl World {
                 prop_assert!(
                     companion_fresh,
                     "{op:?}: companion control frame forwarded with a stale heartbeat"
+                );
+                prop_assert!(
+                    vehicle_fresh,
+                    "{op:?}: companion control frame forwarded on a stale autopilot heartbeat"
                 );
                 self.control_forwarded += 1;
             }
@@ -615,6 +629,8 @@ proptest! {
         let cfg = shipped().supervisor;
         let (guided, fallback) = (cfg.guided_mode, cfg.fallback_mode);
         let timeout = cfg.companion_heartbeat_timeout_ms;
+        let state_timeout = cfg.vehicle_state_timeout_ms;
+        let mut vehicle_hb: Option<u64> = None;
         let mut s = Supervisor::new(cfg, 0);
         let mut now = 0u64;
         let mut reported: Option<(u32, bool)> = None;
@@ -624,6 +640,7 @@ proptest! {
             let actions = match kind {
                 0 => {
                     reported = Some((n, flag));
+                    vehicle_hb = Some(now);
                     let hb = Heartbeat::decode(
                         &frame(VEHICLE, id::HEARTBEAT, &vehicle_heartbeat(n, flag)).payload_padded(),
                     );
@@ -685,7 +702,9 @@ proptest! {
             let gate = s.gate_control(now);
             prop_assert_eq!(
                 gate.is_ok(),
-                state == State::Active && now - companion_hb <= timeout
+                state == State::Active
+                    && now - companion_hb <= timeout
+                    && vehicle_hb.is_some_and(|t| now - t <= state_timeout)
             );
         }
     }

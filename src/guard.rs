@@ -1407,6 +1407,8 @@ pub(crate) mod tests {
         guard: Guard,
         sink: MemorySink,
         now: u64,
+        /// Payload of the newest autopilot HEARTBEAT, replayed by `refresh`.
+        vehicle_hb: Option<Vec<u8>>,
     }
 
     impl Rig {
@@ -1416,6 +1418,7 @@ pub(crate) mod tests {
                 guard: Guard::new(cfg, Box::new(sink.clone()), 0),
                 sink,
                 now: 0,
+                vehicle_hb: None,
             }
         }
 
@@ -1439,6 +1442,9 @@ pub(crate) mod tests {
         }
 
         fn fc(&mut self, msgid: u32, payload: &[u8]) -> Vec<Output> {
+            if msgid == id::HEARTBEAT {
+                self.vehicle_hb = Some(payload.to_vec());
+            }
             let mut out = Vec::new();
             self.guard
                 .on_fc_frame(frame(1, 1, 0, msgid, payload), self.now, &mut out);
@@ -1466,10 +1472,15 @@ pub(crate) mod tests {
             out
         }
 
-        /// Keep telemetry and both heartbeats fresh at the current time.
+        /// Keep telemetry and both heartbeats fresh at the current time. The
+        /// autopilot heartbeat repeats the newest one, so the reported mode
+        /// and arming state do not change.
         fn refresh(&mut self) {
             self.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
             self.companion(id::HEARTBEAT, &hb(0, false).encode());
+            if let Some(payload) = self.vehicle_hb.clone() {
+                self.fc(id::HEARTBEAT, &payload);
+            }
         }
 
         fn events(&self, kind: Kind) -> Vec<Event> {
@@ -2264,6 +2275,37 @@ pub(crate) mod tests {
         );
         expect_denied_ack(&out, 22);
         assert_eq!(r.last_event().reason, "vehicle_state_unknown");
+    }
+
+    /// M1: setpoints and commands are refused while the newest autopilot
+    /// heartbeat is older than the vehicle state bound, even though the
+    /// vehicle is not yet declared lost.
+    #[test]
+    fn m1_control_is_refused_on_a_stale_vehicle_heartbeat() {
+        let mut r = Rig::flying();
+        r.now = 600;
+        r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        let out = r.companion(
+            id::SET_POSITION_TARGET_LOCAL_NED,
+            &velocity_setpoint(1.0, 0.0, 0.0),
+        );
+        assert!(to_fc(&out).is_empty());
+        assert_eq!(r.last_event().reason, "vehicle_state_stale");
+        let out = r.companion(
+            id::COMMAND_LONG,
+            &command_long(22, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0]),
+        );
+        expect_denied_ack(&out, 22);
+        assert_eq!(r.last_event().reason, "vehicle_state_stale");
+        assert_eq!(r.guard.state(), State::Active);
+        // The next autopilot heartbeat restores control.
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        let out = r.companion(
+            id::SET_POSITION_TARGET_LOCAL_NED,
+            &velocity_setpoint(1.0, 0.0, 0.0),
+        );
+        assert_eq!(to_fc(&out).len(), 1);
     }
 
     // ---- home, timers, audit volume ---------------------------------------

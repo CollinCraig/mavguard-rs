@@ -290,7 +290,14 @@ mode (LOITER, RTL, LAND, BRAKE): it can replace the pilot's chosen mode
 once, but it also leaves GUIDED, so the guard yields all the same.
 
 Detection is bounded by the heartbeat interval the guard requests from the
-autopilot (`heartbeat_rate_hz`, default 5 Hz, so 200 ms worst case).
+autopilot (`heartbeat_rate_hz`, default 5 Hz, so 200 ms worst case) as long
+as heartbeats keep arriving. If they stop, the last mode the guard saw is
+trusted for at most `vehicle_state_timeout_ms` (default 500, 2.5 intervals at
+5 Hz). After that, setpoints and control commands are refused with
+`vehicle_state_stale` until the next heartbeat, so a mode switch in a lost
+heartbeat cannot leave the companion in control for longer. The state stays
+`ACTIVE` meanwhile, and only after `vehicle_heartbeat_timeout_ms` (default
+3000) does the guard declare the autopilot lost and enter `AWAITING_VEHICLE`.
 
 ### Supervisor states
 
@@ -301,7 +308,7 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
 | `custom_mode` | State | Companion control |
 | --- | --- | --- |
 | 0 | `AWAITING_VEHICLE` | blocked: no autopilot heartbeat yet, or it stopped |
-| 1 | `ACTIVE` | allowed, within policy |
+| 1 | `ACTIVE` | allowed, within policy, while the companion heartbeat and the autopilot heartbeat are fresh |
 | 2 | `YIELDED_TO_PILOT` | blocked until the vehicle is back in GUIDED |
 | 3 | `WATCHDOG_TRIPPED` | blocked until the vehicle leaves and re-enters GUIDED |
 
@@ -463,6 +470,7 @@ mavguard does not authenticate clients.
 | `watchdog_fallback_mode` | 5 | Mode commanded on a trip |
 | `retry_interval_ms` | 1000 | Repeat interval until the mode change is confirmed |
 | `guided_mode` | 4 | The mode in which companions have authority |
+| `vehicle_state_timeout_ms` | 500 | Autopilot heartbeat age after which companion control is refused (`vehicle_state_stale`). At least two intervals at `heartbeat_rate_hz`, at least 2000 with `request_streams = false` (ArduPilot then sends 1 Hz), and no longer than `vehicle_heartbeat_timeout_ms` |
 | `vehicle_heartbeat_timeout_ms` | 3000 | Autopilot silence that returns the guard to `AWAITING_VEHICLE` |
 | `companion_sysid`, `companion_compid` | any | Restrict which heartbeat counts as the companion |
 
@@ -472,7 +480,7 @@ mavguard does not authenticate clients.
 | --- | --- | --- |
 | `request_streams` | true | Ask the autopilot for the messages the guard needs |
 | `position_rate_hz` | 10 | `GLOBAL_POSITION_INT` and `LOCAL_POSITION_NED` rate |
-| `heartbeat_rate_hz` | 5 | Autopilot `HEARTBEAT` rate. Bounds pilot override detection |
+| `heartbeat_rate_hz` | 5 | Autopilot `HEARTBEAT` rate. Bounds pilot override detection and sets the floor for `vehicle_state_timeout_ms` |
 
 ### `[audit]`
 
@@ -657,8 +665,9 @@ every step these must hold:
    back into GUIDED. Only the pilot does that.
 2. No companion request for GUIDED is forwarded, and nothing from a
    companion travels on the urgent lane.
-3. A companion control frame is forwarded only while the guard is `ACTIVE`
-   and the companion heartbeat is fresh.
+3. A companion control frame is forwarded only while the guard is `ACTIVE`,
+   the companion heartbeat is fresh and the newest autopilot heartbeat is no
+   older than `vehicle_state_timeout_ms`.
 4. The guard is `ACTIVE` only while the newest autopilot heartbeat it has
    seen reports GUIDED.
 5. A companion frame never lifts `YIELDED_TO_PILOT` or `AWAITING_VEHICLE`,

@@ -38,6 +38,11 @@ pub const DEFAULT_ALLOW: &[u16] = &[
 /// heartbeats, before the supervisor has seen the change and yielded.
 pub const DEFAULT_ALLOWED_MODES: &[u32] = &[5, 6, 9, 17];
 
+/// Smallest `vehicle_state_timeout_ms` accepted when the guard does not set
+/// the autopilot's heartbeat rate itself: two intervals of ArduPilot's fixed
+/// 1 Hz HEARTBEAT.
+pub const ARDUPILOT_HEARTBEAT_FLOOR_MS: u64 = 2000;
+
 /// Configuration error with a message suitable for the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -165,6 +170,7 @@ struct RawWatchdog {
     watchdog_fallback_mode: u32,
     retry_interval_ms: u64,
     vehicle_heartbeat_timeout_ms: u64,
+    vehicle_state_timeout_ms: u64,
     guided_mode: u32,
     companion_sysid: Option<u8>,
     companion_compid: Option<u8>,
@@ -177,6 +183,7 @@ impl Default for RawWatchdog {
             watchdog_fallback_mode: 5,
             retry_interval_ms: 1000,
             vehicle_heartbeat_timeout_ms: 3000,
+            vehicle_state_timeout_ms: 500,
             guided_mode: 4,
             companion_sysid: None,
             companion_compid: None,
@@ -490,6 +497,28 @@ impl Config {
         if w.vehicle_heartbeat_timeout_ms < 1000 {
             return err("[watchdog] vehicle_heartbeat_timeout_ms must be at least 1000");
         }
+        if w.vehicle_state_timeout_ms < 100 {
+            return err("[watchdog] vehicle_state_timeout_ms must be at least 100");
+        }
+        if w.vehicle_state_timeout_ms > w.vehicle_heartbeat_timeout_ms {
+            return err(
+                "[watchdog] vehicle_state_timeout_ms must not be longer than vehicle_heartbeat_timeout_ms",
+            );
+        }
+        // Shorter than two heartbeat intervals, every lost or late heartbeat
+        // would refuse control. With request_streams the guard sets the rate.
+        // Without it the autopilot keeps its own rate, 1 Hz on ArduPilot.
+        if t.request_streams {
+            if 2000.0 / t.heartbeat_rate_hz as f64 > w.vehicle_state_timeout_ms as f64 {
+                return err(
+                    "[watchdog] vehicle_state_timeout_ms must cover at least two heartbeat intervals at [telemetry] heartbeat_rate_hz",
+                );
+            }
+        } else if w.vehicle_state_timeout_ms < ARDUPILOT_HEARTBEAT_FLOOR_MS {
+            return err(format!(
+                "[watchdog] vehicle_state_timeout_ms must be at least {ARDUPILOT_HEARTBEAT_FLOOR_MS} with request_streams = false: the autopilot then sends HEARTBEAT at its own rate, 1 Hz on ArduPilot"
+            ));
+        }
 
         // ---- audit --------------------------------------------------------
         let a = &raw.audit;
@@ -548,6 +577,7 @@ impl Config {
                 supervisor: SupervisorConfig {
                     companion_heartbeat_timeout_ms: w.companion_heartbeat_timeout_ms,
                     vehicle_heartbeat_timeout_ms: w.vehicle_heartbeat_timeout_ms,
+                    vehicle_state_timeout_ms: w.vehicle_state_timeout_ms,
                     guided_mode: w.guided_mode,
                     fallback_mode: w.watchdog_fallback_mode,
                     retry_interval_ms: w.retry_interval_ms,
@@ -670,6 +700,11 @@ dir = "audit"
         assert!(lim.velocity_horizon_s >= 3.0);
         assert_eq!(c.guard.supervisor.companion_heartbeat_timeout_ms, 500);
         assert_eq!(c.guard.supervisor.fallback_mode, 5);
+        // Control is refused once the newest autopilot heartbeat is older than
+        // 2.5 intervals at the requested 5 Hz.
+        assert_eq!(c.guard.supervisor.vehicle_state_timeout_ms, 500);
+        assert!(c.guard.request_streams);
+        assert_eq!(c.guard.heartbeat_rate_hz, 5.0);
         assert!(c
             .guard
             .policy
@@ -862,7 +897,46 @@ dir = "audit"
         assert!(
             error_of(with("[telemetry]\nheartbeat_rate_hz = 500")).contains("heartbeat_rate_hz")
         );
-        assert!(with("[telemetry]\nrequest_streams = false\nposition_rate_hz = 1").is_ok());
+        assert!(with(
+            "[telemetry]\nrequest_streams = false\nposition_rate_hz = 1\n[watchdog]\nvehicle_state_timeout_ms = 2000"
+        )
+        .is_ok());
+    }
+
+    /// M1: companion control rests on the newest autopilot heartbeat, so its
+    /// age bound has a default well under the 3 s heartbeat timeout and is
+    /// checked against the heartbeat rate the autopilot actually sends.
+    #[test]
+    fn m1_vehicle_state_timeout_is_validated() {
+        let c = Config::from_toml(MINIMAL).unwrap();
+        assert_eq!(c.guard.supervisor.vehicle_state_timeout_ms, 500);
+        assert_eq!(c.guard.supervisor.vehicle_heartbeat_timeout_ms, 3000);
+        let c = with("[watchdog]\nvehicle_state_timeout_ms = 800").unwrap();
+        assert_eq!(c.guard.supervisor.vehicle_state_timeout_ms, 800);
+        assert!(
+            error_of(with("[watchdog]\nvehicle_state_timeout_ms = 50")).contains("at least 100")
+        );
+        assert!(error_of(with(
+            "[watchdog]\nvehicle_state_timeout_ms = 3500\nvehicle_heartbeat_timeout_ms = 3000"
+        ))
+        .contains("not be longer"));
+        // Two intervals at the requested rate: 400 ms at 5 Hz, 1000 ms at 2 Hz.
+        assert!(with("[watchdog]\nvehicle_state_timeout_ms = 400").is_ok());
+        assert!(error_of(with("[watchdog]\nvehicle_state_timeout_ms = 399"))
+            .contains("two heartbeat intervals"));
+        assert!(error_of(with("[telemetry]\nheartbeat_rate_hz = 2"))
+            .contains("vehicle_state_timeout_ms"));
+        assert!(with(
+            "[telemetry]\nheartbeat_rate_hz = 2\n[watchdog]\nvehicle_state_timeout_ms = 1000"
+        )
+        .is_ok());
+        // Without stream requests the autopilot keeps its own 1 Hz rate.
+        assert!(error_of(with("[telemetry]\nrequest_streams = false"))
+            .contains("request_streams = false"));
+        assert!(with(
+            "[telemetry]\nrequest_streams = false\n[watchdog]\nvehicle_state_timeout_ms = 2000"
+        )
+        .is_ok());
     }
 
     #[test]

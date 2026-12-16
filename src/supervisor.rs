@@ -27,6 +27,11 @@ pub struct SupervisorConfig {
     pub companion_heartbeat_timeout_ms: u64,
     /// Autopilot heartbeat age after which vehicle state is unknown.
     pub vehicle_heartbeat_timeout_ms: u64,
+    /// Autopilot heartbeat age after which companion control is refused in
+    /// [`State::Active`], milliseconds. Shorter than
+    /// `vehicle_heartbeat_timeout_ms`: a pilot mode change can only be seen
+    /// in a heartbeat, so control must not outlive the last one for long.
+    pub vehicle_state_timeout_ms: u64,
     /// Custom mode in which the companion may hold control (GUIDED = 4).
     pub guided_mode: u32,
     /// Custom mode commanded when the watchdog trips (LOITER = 5).
@@ -221,8 +226,19 @@ impl Supervisor {
         self.companion_age_ms(now_ms) > self.cfg.companion_heartbeat_timeout_ms
     }
 
+    /// Age of the newest autopilot heartbeat, or `None` before the first.
+    pub fn vehicle_age_ms(&self, now_ms: u64) -> Option<u64> {
+        self.vehicle.map(|v| now_ms.saturating_sub(v.last_hb_ms))
+    }
+
     /// Decide whether a companion control request may proceed right now.
     /// Returns the reason code when it may not.
+    ///
+    /// In [`State::Active`] the vehicle mode the decision rests on must be
+    /// recent: a pilot mode switch shows up only in the next autopilot
+    /// heartbeat, so once the newest one is older than
+    /// `vehicle_state_timeout_ms` control is refused, long before the
+    /// vehicle heartbeat timeout declares the autopilot lost.
     pub fn gate_control(&self, now_ms: u64) -> Result<(), &'static str> {
         match self.state {
             State::AwaitingVehicle => Err("vehicle_state_unknown"),
@@ -231,6 +247,11 @@ impl Supervisor {
             State::Active => {
                 if self.companion_stale(now_ms) {
                     Err("companion_heartbeat_stale")
+                } else if self
+                    .vehicle_age_ms(now_ms)
+                    .is_none_or(|age| age > self.cfg.vehicle_state_timeout_ms)
+                {
+                    Err("vehicle_state_stale")
                 } else {
                     Ok(())
                 }
@@ -498,6 +519,7 @@ pub(crate) mod tests {
         SupervisorConfig {
             companion_heartbeat_timeout_ms: 500,
             vehicle_heartbeat_timeout_ms: 3000,
+            vehicle_state_timeout_ms: 500,
             guided_mode: 4,
             fallback_mode: 5,
             retry_interval_ms: 1000,
@@ -915,6 +937,49 @@ pub(crate) mod tests {
         assert_eq!(State::YieldedToPilot.code(), 2);
         assert_eq!(State::WatchdogTripped.code(), 3);
         assert_eq!(State::YieldedToPilot.as_str(), "YIELDED_TO_PILOT");
+    }
+
+    /// M1: the last vehicle mode used to count as current for the whole 3 s
+    /// heartbeat timeout, so a pilot mode switch in a lost heartbeat left the
+    /// companion in control for up to 3 s. Control now needs a heartbeat no
+    /// older than `vehicle_state_timeout_ms`.
+    #[test]
+    fn m1_active_control_needs_a_recent_vehicle_heartbeat() {
+        let mut s = flying(0);
+        s.on_companion_heartbeat(255, 190, 400);
+        assert_eq!(s.vehicle_age_ms(500), Some(500));
+        assert_eq!(s.gate_control(500), Ok(()), "exactly at the bound");
+        assert_eq!(s.gate_control(501), Err("vehicle_state_stale"));
+        // Refusing control is all it does: no state change, no fallback.
+        assert!(s.tick(501).is_empty());
+        assert_eq!(s.state(), State::Active);
+        // A fresh heartbeat in guided gives control back at once.
+        s.on_companion_heartbeat(255, 190, 800);
+        assert!(s.on_vehicle_heartbeat(1, 1, &hb(4, true), 900).is_empty());
+        assert_eq!(s.gate_control(900), Ok(()));
+        s.on_companion_heartbeat(255, 190, 1300);
+        assert_eq!(s.gate_control(1401), Err("vehicle_state_stale"));
+        // The heartbeat timeout still decides when the vehicle is lost.
+        s.on_companion_heartbeat(255, 190, 3800);
+        assert!(s.tick(3900).is_empty());
+        assert_eq!(s.state(), State::Active);
+        assert_eq!(s.gate_control(3900), Err("vehicle_state_stale"));
+        assert!(events(&s.tick(3901)).contains(&&Event::VehicleLost { silent_ms: 3001 }));
+        assert_eq!(s.gate_control(3901), Err("vehicle_state_unknown"));
+    }
+
+    #[test]
+    fn m1_vehicle_state_bound_follows_the_configuration() {
+        let mut cfg = test_config();
+        cfg.vehicle_state_timeout_ms = 1200;
+        let mut s = Supervisor::new(cfg, 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 0);
+        s.on_companion_heartbeat(255, 190, 1000);
+        assert_eq!(s.gate_control(1200), Ok(()));
+        assert_eq!(s.gate_control(1201), Err("vehicle_state_stale"));
+        // A stale companion is reported first: it is the one that must act.
+        assert_eq!(s.gate_control(1501), Err("companion_heartbeat_stale"));
     }
 
     /// MG-9: leaving AwaitingVehicle while armed used to report Armed again,

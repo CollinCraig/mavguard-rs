@@ -85,7 +85,9 @@ companion software sees a refusal instead of a timeout.
 The guard follows the autopilot's heartbeat. The moment the pilot picks a mode
 other than GUIDED, it yields and refuses every companion control request,
 including a request to go back to GUIDED. Only the pilot or a ground station
-can hand control back.
+can hand control back. If the autopilot's heartbeat goes quiet for more than
+500 ms (`vehicle_state_timeout_ms`), companion control is refused until it
+returns, because a mode switch in a lost heartbeat would otherwise go unseen.
 
 ## Measured locally
 

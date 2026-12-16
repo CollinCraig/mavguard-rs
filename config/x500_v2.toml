@@ -115,6 +115,15 @@ watchdog_fallback_mode = 5
 retry_interval_ms = 1000
 
 guided_mode = 4
+
+# Companion control rests on the newest autopilot HEARTBEAT, because that is
+# the only place a pilot mode switch shows up. While it is older than this,
+# setpoints and control commands are refused (reason vehicle_state_stale).
+# At the 5 Hz requested in [telemetry] that is 2.5 heartbeat intervals, so one
+# lost heartbeat does not refuse anything. Must cover two intervals.
+vehicle_state_timeout_ms = 500
+# Autopilot silence after which the guard returns to AWAITING_VEHICLE and
+# treats the vehicle state as unknown.
 vehicle_heartbeat_timeout_ms = 3000
 
 # Uncomment to feed the watchdog only from one specific component, so that a
@@ -127,7 +136,7 @@ vehicle_heartbeat_timeout_ms = 3000
 # rely on SRx_ parameters or on a companion requesting them.
 request_streams = true
 position_rate_hz = 10   # GLOBAL_POSITION_INT and LOCAL_POSITION_NED
-heartbeat_rate_hz = 5   # bounds pilot-override detection latency to 200 ms
+heartbeat_rate_hz = 5   # pilot override seen within 200 ms of the mode change
 
 [audit]
 dir = "/var/log/mavguard"
