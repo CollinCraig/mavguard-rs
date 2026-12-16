@@ -1409,6 +1409,8 @@ pub(crate) mod tests {
         now: u64,
         /// Payload of the newest autopilot HEARTBEAT, replayed by `refresh`.
         vehicle_hb: Option<Vec<u8>>,
+        /// Identity `companion` and `refresh` send as.
+        comp: (u8, u8),
     }
 
     impl Rig {
@@ -1419,6 +1421,27 @@ pub(crate) mod tests {
                 sink,
                 now: 0,
                 vehicle_hb: None,
+                comp: COMP,
+            }
+        }
+
+        /// Rig for the shipped configuration, whose watchdog only counts
+        /// heartbeats from the identity it pins.
+        fn shipped() -> Self {
+            let cfg = crate::config::Config::from_toml(include_str!("../config/x500_v2.toml"))
+                .expect("shipped configuration")
+                .guard;
+            let comp = (
+                cfg.supervisor
+                    .companion_sysid
+                    .expect("shipped companion_sysid"),
+                cfg.supervisor
+                    .companion_compid
+                    .expect("shipped companion_compid"),
+            );
+            Rig {
+                comp,
+                ..Rig::new(cfg)
             }
         }
 
@@ -1452,7 +1475,7 @@ pub(crate) mod tests {
         }
 
         fn companion(&mut self, msgid: u32, payload: &[u8]) -> Vec<Output> {
-            self.companion_from(COMP, msgid, payload)
+            self.companion_from(self.comp, msgid, payload)
         }
 
         fn companion_from(&mut self, from: (u8, u8), msgid: u32, payload: &[u8]) -> Vec<Output> {
@@ -2531,11 +2554,8 @@ pub(crate) mod tests {
     /// arrive at 5 Hz, so the guard learns of the change up to 200 ms late.
     /// In that window nothing the companion sends may put the vehicle back.
     fn guided_spam_cannot_undo(mode_after: u32) {
-        let cfg = crate::config::Config::from_toml(include_str!("../config/x500_v2.toml"))
-            .expect("shipped configuration")
-            .guard;
-        let guided = cfg.supervisor.guided_mode;
-        let mut r = Rig::new(cfg);
+        let mut r = Rig::shipped();
+        let guided = r.guard.cfg.supervisor.guided_mode;
         r.fc(
             id::HOME_POSITION,
             &HomePosition {
@@ -2573,7 +2593,7 @@ pub(crate) mod tests {
             ));
             out.extend(r.tick());
             for f in to_fc(&out) {
-                let from_companion = (f.sysid, f.compid) == COMP;
+                let from_companion = (f.sysid, f.compid) == r.comp;
                 match f.msgid {
                     id::COMMAND_LONG => {
                         let c = CommandLong::decode(&f.payload_padded());
@@ -2729,7 +2749,7 @@ pub(crate) mod tests {
             .unwrap()
             .guard;
         assert!(!shipped.policy.commands.passthrough_msg_ids.contains(&66));
-        let mut r = Rig::new(shipped);
+        let mut r = Rig::shipped();
         r.fc(id::HEARTBEAT, &hb(4, true).encode());
         let out = r.companion(REQUEST_DATA_STREAM, &request_data_stream(6, 0, false));
         assert!(to_fc(&out).is_empty());
@@ -2804,7 +2824,7 @@ pub(crate) mod tests {
         assert!(lim.velocity_horizon_s >= GUID_TIMEOUT_S);
 
         let forwarded = |north_m: f64, alt_m: f64, v: (f32, f32, f32)| {
-            let mut r = Rig::new(cfg.clone());
+            let mut r = Rig::shipped();
             r.fc(
                 id::HOME_POSITION,
                 &HomePosition {
@@ -3259,6 +3279,42 @@ pub(crate) mod tests {
             causes,
             ["companion_identity_mismatch", "companion_identity_mismatch"]
         );
+    }
+
+    /// M2: with the shipped configuration only the pinned companion identity
+    /// feeds the watchdog. A second loopback client heartbeating as any other
+    /// identity, at any rate, cannot keep it quiet once the real companion
+    /// stops.
+    #[test]
+    fn m2_stranger_heartbeats_do_not_feed_the_shipped_watchdog() {
+        let mut r = Rig::shipped();
+        assert_eq!(r.comp, (1, 191));
+        r.refresh();
+        r.fc(id::HEARTBEAT, &hb(4, true).encode());
+        assert_eq!(r.guard.state(), State::Active);
+        let strangers = [(255, 190), (1, 190), (245, 191), (2, 191), (1, 0)];
+        let mut tripped_at = None;
+        for t in (20..=1000u64).step_by(20) {
+            r.now = t;
+            // Autopilot and position stay fresh, the real companion is silent.
+            r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
+            r.fc(id::HEARTBEAT, &hb(4, true).encode());
+            for who in strangers {
+                let out = r.companion_from(
+                    who,
+                    id::HEARTBEAT,
+                    &heartbeat_of(MAV_TYPE_ONBOARD_CONTROLLER),
+                );
+                assert!(to_fc(&out).is_empty(), "{who:?} forwarded");
+            }
+            r.tick();
+            if tripped_at.is_none() && r.guard.state() == State::WatchdogTripped {
+                tripped_at = Some(t);
+            }
+        }
+        // Silent since t=0 with a 500 ms timeout: the first tick past it.
+        assert_eq!(tripped_at, Some(520));
+        assert_eq!(r.events(Kind::WatchdogTrip).len(), 1);
     }
 
     // ---- MG-9: fallback home after a heartbeat gap -----------------------------

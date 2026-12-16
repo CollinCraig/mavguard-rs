@@ -126,10 +126,15 @@ vehicle_state_timeout_ms = 500
 # treats the vehicle state as unknown.
 vehicle_heartbeat_timeout_ms = 3000
 
-# Uncomment to feed the watchdog only from one specific component, so that a
-# console connected alongside cannot mask a dead autonomy stack.
-# companion_sysid = 245
-# companion_compid = 191
+# Only HEARTBEATs from this identity feed the watchdog and are forwarded to
+# the autopilot, so a console or any other loopback client connected
+# alongside cannot keep the watchdog quiet while the autonomy stack is dead.
+# 1/191 is the Pi 5 autonomy stack (system id of the vehicle, component
+# MAV_COMP_ID_ONBOARD_COMPUTER). It matches WDG_SYSID and WDG_COMPID of the
+# autopilot's companion_watchdog.lua, so both watchdogs follow the same
+# heartbeat. Change all four together.
+companion_sysid = 1
+companion_compid = 191
 
 [telemetry]
 # mavguard asks the autopilot for the streams it depends on, so it does not

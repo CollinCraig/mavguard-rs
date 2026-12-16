@@ -40,7 +40,8 @@ use proptest::prelude::*;
 use proptest::test_runner::TestCaseError;
 
 const VEHICLE: (u8, u8) = (1, 1);
-const COMPANION: (u8, u8) = (255, 190);
+/// The identity the shipped configuration pins for the watchdog.
+const COMPANION: (u8, u8) = (1, 191);
 const PEER: u64 = 7;
 const TICK_MS: u64 = 10;
 

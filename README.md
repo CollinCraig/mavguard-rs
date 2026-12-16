@@ -146,7 +146,9 @@ Read this before trusting the envelope.
 - **The pilot needs a mode switch** that reaches the autopilot directly.
   Override detection relies on the autopilot's heartbeat.
 - **Companion identity is not authenticated.** Pin it with `companion_sysid`
-  and `companion_compid`. MAVLink 2 signing is passed through, not validated.
+  and `companion_compid` (the shipped config pins 1/191, the identity the
+  autopilot's Lua watchdog also expects), so only that identity feeds the
+  watchdog. MAVLink 2 signing is passed through, not validated.
 - **If mavguard stops,** the companion is cut off and the autopilot keeps its
   last GUIDED target. Configure the autopilot's GCS failsafe.
 - **ArduCopter only by default.** Other vehicle types need `guided_mode`,

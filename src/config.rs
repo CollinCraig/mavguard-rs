@@ -450,6 +450,18 @@ impl Config {
 
         // ---- watchdog -----------------------------------------------------
         let w = &raw.watchdog;
+        // A companion identity that can never feed the watchdog: frames with
+        // the autopilot's or the guard's own identity are refused as spoofed
+        // before the watchdog sees them, so the watchdog would always trip.
+        if let (Some(sys), Some(comp)) = (w.companion_sysid, w.companion_compid) {
+            if (sys, comp) == (idn.vehicle_sysid, idn.vehicle_compid)
+                || (sys, comp) == (idn.guard_sysid, idn.guard_compid)
+            {
+                return err(format!(
+                    "[watchdog] companion_sysid/companion_compid {sys}/{comp} is the autopilot's or the guard's own identity"
+                ));
+            }
+        }
         if w.companion_heartbeat_timeout_ms < 50 {
             return err("[watchdog] companion_heartbeat_timeout_ms must be at least 50");
         }
@@ -711,6 +723,10 @@ dir = "audit"
             .commands
             .allow
             .contains(&cmd::COMPONENT_ARM_DISARM));
+        // Only the autonomy stack feeds the watchdog: system 1, component
+        // 191, the WDG_SYSID and WDG_COMPID of companion_watchdog.lua.
+        assert_eq!(c.guard.supervisor.companion_sysid, Some(1));
+        assert_eq!(c.guard.supervisor.companion_compid, Some(191));
         // Companion endpoints must stay on loopback in the shipped config.
         for ep in &c.companions {
             assert!(ep.to_string().contains("127.0.0.1"), "{ep}");
@@ -886,6 +902,26 @@ dir = "audit"
         assert_eq!(c.guard.supervisor.companion_sysid, Some(245));
         assert_eq!(c.guard.supervisor.companion_compid, Some(191));
         assert_eq!(c.guard.supervisor.fallback_mode, 17);
+    }
+
+    /// M2: a companion identity the guard refuses as spoofed could never
+    /// feed the watchdog, so it is a load error.
+    #[test]
+    fn m2_companion_identity_cannot_be_the_vehicle_or_the_guard() {
+        for (sys, comp) in [(1, 1), (1, 194)] {
+            let e = error_of(with(&format!(
+                "[watchdog]\ncompanion_sysid = {sys}\ncompanion_compid = {comp}"
+            )));
+            assert!(e.contains("own identity"), "{sys}/{comp}: {e}");
+        }
+        let c = with("[watchdog]\ncompanion_sysid = 1\ncompanion_compid = 191").unwrap();
+        assert_eq!(
+            (
+                c.guard.supervisor.companion_sysid,
+                c.guard.supervisor.companion_compid
+            ),
+            (Some(1), Some(191))
+        );
     }
 
     #[test]

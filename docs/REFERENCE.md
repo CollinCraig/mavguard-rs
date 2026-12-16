@@ -236,13 +236,19 @@ vehicle only if it is addressed to it: `target_system` must be
 component is dropped, and a command for one is refused with
 `MAV_RESULT_DENIED`.
 
-**Companion heartbeats.** Every companion heartbeat feeds the watchdog, but
-one is forwarded to the autopilot only if it does not claim the ground
-station's identity: a heartbeat from system `gcs_sysid` (255, ArduPilot's
-default `SYSID_MYGCS`) or with type `MAV_TYPE_GCS` is withheld, because it
-could keep the autopilot's GCS failsafe quiet. With `companion_sysid` and
-`companion_compid` set, a heartbeat from any other identity is withheld too.
-Each withheld identity (up to 16) is written to the audit log once.
+**Companion heartbeats.** With `companion_sysid` and `companion_compid` set,
+only a heartbeat from that identity feeds the watchdog, and a heartbeat from
+any other identity is withheld from the autopilot. The shipped configuration
+sets 1/191, which is also `WDG_SYSID`/`WDG_COMPID` of the autopilot-side
+`companion_watchdog.lua`, so a second loopback client cannot keep either
+watchdog quiet while the autonomy stack is dead. Without them every companion
+heartbeat feeds the watchdog. Either way a heartbeat is forwarded to the
+autopilot only if it does not claim the ground station's identity: a
+heartbeat from system `gcs_sysid` (255, ArduPilot's default `SYSID_MYGCS`) or
+with type `MAV_TYPE_GCS` is withheld, because it could keep the autopilot's
+GCS failsafe quiet. A withheld heartbeat from the pinned identity still feeds
+the watchdog. Each withheld identity (up to 16) is written to the audit log
+once.
 
 ### Companion heartbeat watchdog
 
@@ -353,7 +359,9 @@ Read this before trusting the envelope.
   `yaw_rate` fields and `CONDITION_YAW` are clamped.
 - Companion identity is not authenticated. A companion can claim any system
   id other than the vehicle's, the guard's and `gcs_sysid`. Set
-  `companion_sysid` and `companion_compid` to pin the one that counts.
+  `companion_sysid` and `companion_compid` to pin the one that counts (the
+  shipped configuration does). A local process that claims the pinned
+  identity itself still feeds the watchdog.
 - Position targets are bounded in space, not in speed. The autopilot flies to
   a position target at its own waypoint speed (8.9 m/s in the SITL flight
   below, with a 3 m/s velocity limit configured). Set the autopilot's
@@ -472,7 +480,7 @@ mavguard does not authenticate clients.
 | `guided_mode` | 4 | The mode in which companions have authority |
 | `vehicle_state_timeout_ms` | 500 | Autopilot heartbeat age after which companion control is refused (`vehicle_state_stale`). At least two intervals at `heartbeat_rate_hz`, at least 2000 with `request_streams = false` (ArduPilot then sends 1 Hz), and no longer than `vehicle_heartbeat_timeout_ms` |
 | `vehicle_heartbeat_timeout_ms` | 3000 | Autopilot silence that returns the guard to `AWAITING_VEHICLE` |
-| `companion_sysid`, `companion_compid` | any | Restrict which heartbeat counts as the companion |
+| `companion_sysid`, `companion_compid` | any | Restrict which heartbeat feeds the watchdog and is forwarded. The shipped configuration sets 1 and 191, matching `WDG_SYSID` and `WDG_COMPID` of the autopilot's Lua watchdog. Cannot be the autopilot's or the guard's identity |
 
 ### `[telemetry]`
 

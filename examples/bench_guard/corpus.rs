@@ -27,8 +27,9 @@ use std::sync::{Arc, Mutex};
 /// The configuration shipped in the repository.
 pub const SHIPPED_CONFIG: &str = include_str!("../../config/x500_v2.toml");
 
-/// System and component id of the simulated companion.
-pub const COMPANION: (u8, u8) = (245, 191);
+/// System and component id of the simulated companion: the identity the
+/// shipped configuration pins with `companion_sysid` and `companion_compid`.
+pub const COMPANION: (u8, u8) = (1, 191);
 
 /// Peer id of the simulated companion connection.
 pub const PEER: u64 = 1;
