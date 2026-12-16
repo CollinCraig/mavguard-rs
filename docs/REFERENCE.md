@@ -265,7 +265,14 @@ GUIDED, the guard:
 1. sends a zero-velocity `SET_POSITION_TARGET_LOCAL_NED`,
 2. sends `DO_SET_MODE` to `watchdog_fallback_mode` (default 5, LOITER), and
    repeats both every `retry_interval_ms` until the autopilot reports the new
-   mode,
+   mode. A command counts as refused when an autopilot heartbeat from at
+   least half a retry interval later still reports GUIDED (ArduCopter
+   refuses LOITER without a position estimate). After
+   `escalate_after_refusals` refusals (default 2) the retries command
+   `escalation_mode` (default 9, LAND) instead, written to the audit log
+   with `escalated: true` and announced as `WATCHDOG ESCALATE`. LAND needs
+   no position estimate. A companion heartbeat that comes back meanwhile
+   changes nothing, because the trip is latched (see below).
 3. writes `WATCHDOG_TRIP` to the audit log and blocks companion control.
 
 Both frames travel on a separate urgent lane to the flight controller link.
@@ -497,6 +504,8 @@ mavguard does not authenticate clients.
 | `companion_heartbeat_timeout_ms` | 500 | Silence that trips the watchdog |
 | `watchdog_fallback_mode` | 5 | Mode commanded on a trip. One of 5 LOITER, 6 RTL, 9 LAND, 17 BRAKE and 21 SMART_RTL |
 | `retry_interval_ms` | 1000 | Repeat interval until the mode change is confirmed |
+| `escalation_mode` | 9 | Mode the retries command once the fallback has been refused `escalate_after_refusals` times. One of the five fallback modes, never `guided_mode`. Equal to `watchdog_fallback_mode`, it disables escalation |
+| `escalate_after_refusals` | 2 | Refused fallback commands before escalating, 1 to 10 |
 | `guided_mode` | 4 | The mode in which companions have authority |
 | `vehicle_state_timeout_ms` | 500 | Autopilot heartbeat age after which companion control is refused (`vehicle_state_stale`). At least two intervals at `heartbeat_rate_hz`, at least 2000 with `request_streams = false` (ArduPilot then sends 1 Hz), and no longer than `vehicle_heartbeat_timeout_ms` |
 | `vehicle_heartbeat_timeout_ms` | 3000 | Autopilot silence that returns the guard to `AWAITING_VEHICLE` |

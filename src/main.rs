@@ -138,8 +138,11 @@ fn print_summary(cfg: &Config) {
     );
     println!("  allow PARAM_SET    {}", c.allow_param_set);
     println!(
-        "  watchdog           {} ms -> mode {}",
-        s.companion_heartbeat_timeout_ms, s.fallback_mode
+        "  watchdog           {} ms -> mode {}, mode {} after {} refusals",
+        s.companion_heartbeat_timeout_ms,
+        s.fallback_mode,
+        s.escalation_mode,
+        s.escalate_after_refusals
     );
     println!(
         "  vehicle state      control refused after {} ms, vehicle lost after {} ms",

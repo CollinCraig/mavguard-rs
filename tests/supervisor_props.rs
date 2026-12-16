@@ -587,8 +587,9 @@ proptest! {
     }
 
     /// The loader refuses every configuration in which the companion could
-    /// request the guided mode, whatever number that mode has, and every
-    /// mode or fallback outside LOITER, RTL, LAND, BRAKE and SMART_RTL.
+    /// request the guided mode, whatever number that mode has, every mode or
+    /// fallback outside LOITER, RTL, LAND, BRAKE and SMART_RTL, and a guided
+    /// mode that the watchdog escalation would command.
     #[test]
     fn config_never_allows_the_guided_mode(
         allowed in prop::collection::vec(
@@ -614,10 +615,12 @@ proptest! {
                 prop_assert_eq!(c.guard.supervisor.guided_mode, guided);
                 prop_assert!(allowed.iter().all(|m| SAFE_MODES.contains(m)));
                 prop_assert!(SAFE_MODES.contains(&fallback));
+                prop_assert_ne!(c.guard.supervisor.escalation_mode, guided);
             }
             Err(e) => prop_assert!(
                 allowed.contains(&guided)
                     || fallback == guided
+                    || guided == shipped().supervisor.escalation_mode
                     || !allowed.iter().all(|m| SAFE_MODES.contains(m))
                     || !SAFE_MODES.contains(&fallback),
                 "rejected for another reason: {e}"
@@ -640,7 +643,8 @@ proptest! {
         )
     ) {
         let cfg = shipped().supervisor;
-        let (guided, fallback) = (cfg.guided_mode, cfg.fallback_mode);
+        let (guided, fallback, escalation) =
+            (cfg.guided_mode, cfg.fallback_mode, cfg.escalation_mode);
         let timeout = cfg.companion_heartbeat_timeout_ms;
         let state_timeout = cfg.vehicle_state_timeout_ms;
         let mut vehicle_hb: Option<u64> = None;
@@ -687,7 +691,7 @@ proptest! {
             for a in &actions {
                 match a {
                     Action::SendFallbackMode(m) => {
-                        prop_assert_eq!(*m, fallback);
+                        prop_assert!(*m == fallback || *m == escalation, "mode {}", m);
                         prop_assert_ne!(*m, guided);
                     }
                     Action::Report(Event::WatchdogTrip { .. }) => {

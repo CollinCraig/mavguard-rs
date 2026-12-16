@@ -26,7 +26,8 @@ It stops a companion from:
 - posing as the autopilot, the guard or the ground station
 
 If the companion goes silent while the vehicle is armed in GUIDED, the guard
-sends a zero-velocity setpoint and switches the vehicle to LOITER (configurable).
+sends a zero-velocity setpoint and switches the vehicle to LOITER, or to LAND
+if the autopilot refuses LOITER twice (both configurable).
 
 **Status.** Built for a Raspberry Pi 5 wired to a Pixhawk 6C running
 ArduCopter. Tested in ArduCopter SITL and on a physical Pixhawk 6C over USB

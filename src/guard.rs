@@ -1188,6 +1188,7 @@ impl Guard {
                 stale_ms,
                 attempt,
                 fallback_mode,
+                escalated,
             } => {
                 self.stats.watchdog_trips += 1;
                 let ev = Event::new(Kind::WatchdogTrip, now_ms, "companion_heartbeat_timeout")
@@ -1196,10 +1197,12 @@ impl Guard {
                     .with("attempt", attempt)
                     .with("fallback_mode", fallback_mode)
                     .with("fallback_mode_name", copter_mode_name(fallback_mode))
+                    .with("escalated", escalated)
                     .with("actions", json!(["zero_velocity_setpoint", "do_set_mode"]));
                 self.audit.record(ev);
                 let text = format!(
-                    "mavguard: WATCHDOG TRIP -> {}",
+                    "mavguard: WATCHDOG {} -> {}",
+                    if escalated { "ESCALATE" } else { "TRIP" },
                     copter_mode_name(fallback_mode)
                 );
                 self.statustext(None, severity::CRITICAL, &text, out);
@@ -2171,6 +2174,53 @@ pub(crate) mod tests {
             "mavguard: WATCHDOG TRIP -> LOITER"
         );
         assert_eq!(r.guard.state(), State::WatchdogTripped);
+    }
+
+    /// L3: when the autopilot keeps reporting GUIDED after two LOITER
+    /// commands, the third command is LAND, audited and announced as an
+    /// escalation.
+    #[test]
+    fn l3_refused_loiter_escalates_to_land_on_the_wire() {
+        let mut r = Rig::flying();
+        let mut commanded = Vec::new();
+        let mut texts = Vec::new();
+        for t in (100..=2600u64).step_by(100) {
+            r.now = t;
+            // The autopilot refuses every mode change and stays in GUIDED.
+            let mut out = Vec::new();
+            if t % 200 == 0 {
+                out.extend(r.fc(id::HEARTBEAT, &hb(4, true).encode()));
+            }
+            out.extend(r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode()));
+            out.extend(r.tick());
+            for f in urgent(&out) {
+                if f.msgid == id::COMMAND_LONG {
+                    let c = CommandLong::decode(&f.payload_padded());
+                    assert_eq!(c.command, cmd::DO_SET_MODE);
+                    commanded.push((t, c.params[1]));
+                }
+            }
+            for (_, f) in to_companion(&out) {
+                if f.msgid == id::STATUSTEXT {
+                    texts.push(StatusText::decode(&f.payload_padded()).text);
+                }
+            }
+        }
+        assert_eq!(commanded, [(600, 5.0), (1600, 5.0), (2600, 9.0)]);
+        assert_eq!(
+            texts,
+            [
+                "mavguard: WATCHDOG TRIP -> LOITER",
+                "mavguard: WATCHDOG TRIP -> LOITER",
+                "mavguard: WATCHDOG ESCALATE -> LAND"
+            ]
+        );
+        let trips = r.events(Kind::WatchdogTrip);
+        assert_eq!(trips.len(), 3);
+        assert_eq!(trips[1].detail["escalated"], false);
+        assert_eq!(trips[2].detail["escalated"], true);
+        assert_eq!(trips[2].detail["fallback_mode"], 9);
+        assert_eq!(trips[2].detail["fallback_mode_name"], "LAND");
     }
 
     #[test]

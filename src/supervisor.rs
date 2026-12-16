@@ -16,7 +16,9 @@
 //! * If the companion heartbeat stalls while the vehicle is armed in guided
 //!   mode the supervisor trips: it stops the vehicle, commands the fallback
 //!   mode and stays in [`State::WatchdogTripped`] until the vehicle has left
-//!   guided mode and later returned to it with a live companion.
+//!   guided mode and later returned to it with a live companion. If the
+//!   autopilot keeps refusing the fallback mode (LOITER needs a position
+//!   estimate), the retries switch to the escalation mode (LAND).
 
 use crate::messages::{Heartbeat, MAV_AUTOPILOT_INVALID, MAV_TYPE_GCS};
 
@@ -38,6 +40,12 @@ pub struct SupervisorConfig {
     pub fallback_mode: u32,
     /// Interval between fallback retries while still in guided mode.
     pub retry_interval_ms: u64,
+    /// Custom mode the retries command instead of `fallback_mode` once the
+    /// autopilot has refused the fallback `escalate_after_refusals` times
+    /// (LAND = 9).
+    pub escalation_mode: u32,
+    /// Refused fallback attempts after which the retries escalate.
+    pub escalate_after_refusals: u32,
     /// System id of the autopilot.
     pub vehicle_sysid: u8,
     /// Component id of the autopilot.
@@ -123,6 +131,9 @@ pub enum Event {
         attempt: u32,
         /// Mode being commanded.
         fallback_mode: u32,
+        /// True when the fallback was refused often enough that the
+        /// escalation mode is being commanded instead.
+        escalated: bool,
     },
     /// Vehicle left guided mode after a trip.
     FallbackConfirmed {
@@ -161,6 +172,9 @@ struct Trip {
     at_ms: u64,
     last_action_ms: u64,
     attempts: u32,
+    /// Attempts the autopilot visibly refused: a heartbeat arrived well after
+    /// the command and still reported the guided mode.
+    refusals: u32,
     left_guided: bool,
 }
 
@@ -434,13 +448,20 @@ impl Supervisor {
         }
     }
 
-    fn fire(&mut self, now_ms: u64, attempt: u32, actions: &mut Vec<Action>) {
+    fn fire(&mut self, now_ms: u64, attempt: u32, refusals: u32, actions: &mut Vec<Action>) {
+        let escalated = refusals >= self.cfg.escalate_after_refusals;
+        let mode = if escalated {
+            self.cfg.escalation_mode
+        } else {
+            self.cfg.fallback_mode
+        };
         actions.push(Action::SendZeroVelocity);
-        actions.push(Action::SendFallbackMode(self.cfg.fallback_mode));
+        actions.push(Action::SendFallbackMode(mode));
         actions.push(Action::Report(Event::WatchdogTrip {
             stale_ms: self.companion_age_ms(now_ms),
             attempt,
-            fallback_mode: self.cfg.fallback_mode,
+            fallback_mode: mode,
+            escalated,
         }));
     }
 
@@ -450,9 +471,10 @@ impl Supervisor {
             at_ms: now_ms,
             last_action_ms: now_ms,
             attempts: 1,
+            refusals: 0,
             left_guided: false,
         });
-        self.fire(now_ms, 1, actions);
+        self.fire(now_ms, 1, 0, actions);
     }
 
     fn restore(&mut self, reason: &'static str, actions: &mut Vec<Action>) {
@@ -494,13 +516,22 @@ impl Supervisor {
                 } else if v.armed {
                     // Still in guided: the fallback has not taken effect.
                     if now_ms.saturating_sub(trip.last_action_ms) >= self.cfg.retry_interval_ms {
+                        // The previous command counts as refused only when a
+                        // heartbeat from at least half a retry interval after
+                        // it still reports guided. A heartbeat sent before the
+                        // autopilot acted on the command, or none at all,
+                        // proves nothing, and the retry repeats the same mode.
+                        let refused =
+                            v.last_hb_ms >= trip.last_action_ms + self.cfg.retry_interval_ms / 2;
                         let attempt = trip.attempts + 1;
+                        let refusals = trip.refusals + u32::from(refused);
                         self.trip = Some(Trip {
                             last_action_ms: now_ms,
                             attempts: attempt,
+                            refusals,
                             ..trip
                         });
-                        self.fire(now_ms, attempt, actions);
+                        self.fire(now_ms, attempt, refusals, actions);
                     }
                 } else if !stale {
                     // Disarmed on the ground without ever leaving guided.
@@ -523,6 +554,8 @@ pub(crate) mod tests {
             guided_mode: 4,
             fallback_mode: 5,
             retry_interval_ms: 1000,
+            escalation_mode: 9,
+            escalate_after_refusals: 2,
             vehicle_sysid: 1,
             vehicle_compid: 1,
             companion_sysid: None,
@@ -661,7 +694,8 @@ pub(crate) mod tests {
                 Action::Report(Event::WatchdogTrip {
                     stale_ms: 501,
                     attempt: 1,
-                    fallback_mode: 5
+                    fallback_mode: 5,
+                    escalated: false,
                 }),
             ]
         );
@@ -741,6 +775,88 @@ pub(crate) mod tests {
         );
         assert!(s.tick(3500).is_empty());
         assert_eq!(s.state(), State::WatchdogTripped);
+    }
+
+    /// The mode a trip or retry commanded, with its escalation flag.
+    fn commanded(actions: &[Action]) -> Option<(u32, u32, bool)> {
+        events(actions).iter().find_map(|e| match e {
+            Event::WatchdogTrip {
+                attempt,
+                fallback_mode,
+                escalated,
+                ..
+            } => {
+                assert!(actions.contains(&Action::SendFallbackMode(*fallback_mode)));
+                assert!(actions.contains(&Action::SendZeroVelocity));
+                Some((*attempt, *fallback_mode, *escalated))
+            }
+            _ => None,
+        })
+    }
+
+    /// L3: LOITER needs a position estimate, so the autopilot can refuse it
+    /// and stay in GUIDED. After two attempts that heartbeats show refused,
+    /// the retries command LAND, whether or not the companion has come back.
+    #[test]
+    fn l3_refused_fallback_escalates_to_land() {
+        let mut s = flying(0);
+        assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
+        // Heartbeats well after each command still report GUIDED.
+        assert!(s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1200).is_empty());
+        assert_eq!(commanded(&s.tick(1501)), Some((2, 5, false)));
+        // The companion comes back: the trip stays latched and escalates.
+        s.on_companion_heartbeat(255, 190, 1600);
+        assert_eq!(s.gate_control(1600), Err("watchdog_tripped"));
+        s.on_companion_heartbeat(255, 190, 2000);
+        assert!(s.on_vehicle_heartbeat(1, 1, &hb(4, true), 2200).is_empty());
+        assert_eq!(commanded(&s.tick(2501)), Some((3, 9, true)));
+        // Escalation stays on for the rest of this trip.
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 3000);
+        assert!(s.tick(3400).is_empty());
+        assert_eq!(commanded(&s.tick(3501)), Some((4, 9, true)));
+        // The autopilot accepts LAND: retries stop.
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(9, true), 3600);
+        assert_eq!(
+            events(&a),
+            vec![&Event::FallbackConfirmed {
+                mode: 9,
+                latency_ms: 3099
+            }]
+        );
+        assert!(s.tick(4600).is_empty());
+        assert_eq!(s.state(), State::WatchdogTripped);
+        // A later trip starts from the configured fallback again.
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 4700);
+        assert_eq!(commanded(&a), Some((1, 5, false)));
+    }
+
+    /// L3: without a heartbeat that clearly postdates the command, a retry is
+    /// not counted as refused and never escalates.
+    #[test]
+    fn l3_no_escalation_without_evidence_of_refusal() {
+        let mut s = flying(0);
+        assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
+        // Heartbeats only shortly after each command: the autopilot may not
+        // have acted on it yet when they were sent.
+        for (hb_at, retry_at, attempt) in
+            [(600u64, 1501u64, 2u32), (1600, 2501, 3), (2600, 3501, 4)]
+        {
+            s.on_vehicle_heartbeat(1, 1, &hb(4, true), hb_at);
+            assert_eq!(commanded(&s.tick(retry_at)), Some((attempt, 5, false)));
+        }
+    }
+
+    #[test]
+    fn l3_escalation_follows_the_configuration() {
+        let mut cfg = test_config();
+        cfg.escalate_after_refusals = 1;
+        cfg.escalation_mode = 17;
+        let mut s = Supervisor::new(cfg, 0);
+        s.on_companion_heartbeat(255, 190, 0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 0);
+        assert_eq!(commanded(&s.tick(501)), Some((1, 5, false)));
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1100);
+        assert_eq!(commanded(&s.tick(1501)), Some((2, 17, true)));
     }
 
     #[test]

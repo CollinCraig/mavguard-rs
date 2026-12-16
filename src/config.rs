@@ -196,6 +196,8 @@ struct RawWatchdog {
     companion_heartbeat_timeout_ms: u64,
     watchdog_fallback_mode: u32,
     retry_interval_ms: u64,
+    escalation_mode: u32,
+    escalate_after_refusals: u32,
     vehicle_heartbeat_timeout_ms: u64,
     vehicle_state_timeout_ms: u64,
     guided_mode: u32,
@@ -209,6 +211,8 @@ impl Default for RawWatchdog {
             companion_heartbeat_timeout_ms: 500,
             watchdog_fallback_mode: 5,
             retry_interval_ms: 1000,
+            escalation_mode: 9,
+            escalate_after_refusals: 2,
             vehicle_heartbeat_timeout_ms: 3000,
             vehicle_state_timeout_ms: 500,
             guided_mode: 4,
@@ -530,6 +534,16 @@ impl Config {
                 safe_mode_list()
             ));
         }
+        if w.escalation_mode == w.guided_mode || !is_safe_mode(w.escalation_mode) {
+            return err(format!(
+                "[watchdog] escalation_mode {} must differ from guided_mode and be one of {}",
+                w.escalation_mode,
+                safe_mode_list()
+            ));
+        }
+        if !(1..=10).contains(&w.escalate_after_refusals) {
+            return err("[watchdog] escalate_after_refusals must be between 1 and 10");
+        }
 
         // ---- telemetry ----------------------------------------------------
         let t = &raw.telemetry;
@@ -643,6 +657,8 @@ impl Config {
                     guided_mode: w.guided_mode,
                     fallback_mode: w.watchdog_fallback_mode,
                     retry_interval_ms: w.retry_interval_ms,
+                    escalation_mode: w.escalation_mode,
+                    escalate_after_refusals: w.escalate_after_refusals,
                     vehicle_sysid: idn.vehicle_sysid,
                     vehicle_compid: idn.vehicle_compid,
                     companion_sysid: w.companion_sysid,
@@ -763,6 +779,9 @@ dir = "audit"
         assert!(lim.velocity_horizon_s >= 3.0);
         assert_eq!(c.guard.supervisor.companion_heartbeat_timeout_ms, 500);
         assert_eq!(c.guard.supervisor.fallback_mode, 5);
+        // LAND once LOITER has been refused twice.
+        assert_eq!(c.guard.supervisor.escalation_mode, 9);
+        assert_eq!(c.guard.supervisor.escalate_after_refusals, 2);
         // Control is refused once the newest autopilot heartbeat is older than
         // 2.5 intervals at the requested 5 Hz.
         assert_eq!(c.guard.supervisor.vehicle_state_timeout_ms, 500);
@@ -1073,6 +1092,28 @@ dir = "audit"
         // An empty list is the tightest choice and stays valid.
         assert!(with("[commands]\nallowed_modes = []").is_ok());
         assert!(DEFAULT_ALLOWED_MODES.iter().all(|m| is_safe_mode(*m)));
+    }
+
+    /// L3: the escalation after refused fallbacks defaults to LAND after two
+    /// refusals and is held to the same safe mode set.
+    #[test]
+    fn l3_escalation_settings_are_validated() {
+        let c = Config::from_toml(MINIMAL).unwrap();
+        assert_eq!(c.guard.supervisor.escalation_mode, 9);
+        assert_eq!(c.guard.supervisor.escalate_after_refusals, 2);
+        let c = with("[watchdog]\nescalation_mode = 17\nescalate_after_refusals = 3").unwrap();
+        assert_eq!(c.guard.supervisor.escalation_mode, 17);
+        assert_eq!(c.guard.supervisor.escalate_after_refusals, 3);
+        for bad in [0u32, 2, 3, 4, 20] {
+            let e = error_of(with(&format!("[watchdog]\nescalation_mode = {bad}")));
+            assert!(e.contains("escalation_mode"), "{bad}: {e}");
+        }
+        for bad in [0u32, 11] {
+            let e = error_of(with(&format!(
+                "[watchdog]\nescalate_after_refusals = {bad}"
+            )));
+            assert!(e.contains("escalate_after_refusals"), "{bad}: {e}");
+        }
     }
 
     #[test]
