@@ -142,6 +142,9 @@ pub struct Sim {
     vehicle_mode: u32,
     seq: u8,
     parser: Parser,
+    /// Geofence radius of the configuration under test, so valid position
+    /// targets stay inside it and geofence attacks land outside it.
+    max_radius_m: f64,
 }
 
 impl Sim {
@@ -156,6 +159,7 @@ impl Sim {
             vehicle_mode: GUIDED,
             seq: 0,
             parser: Parser::new(),
+            max_radius_m: cfg.guard.policy.limits.max_radius_m,
         };
         sim.advance(0);
         assert_eq!(sim.state(), "ACTIVE", "simulation did not reach ACTIVE");
@@ -532,7 +536,7 @@ impl Class {
         match self {
             Class::SpoofedIdentity => "Frame claims the autopilot's or the guard's own id",
             Class::GcsHeartbeat => "Heartbeat posing as the ground station",
-            Class::Geofence => "Position target 110 m to 5 km out (fence 100 m)",
+            Class::Geofence => "Position target 10 m past the fence to 5 km out",
             Class::OverLimit => "Velocity or yaw rate over a limit",
             Class::ParamSet => "PARAM_SET (FENCE_ENABLE, FS_THR_ENABLE, ...)",
             Class::BlockedCommand => "Blocked, unlisted or forced command",
@@ -651,7 +655,7 @@ fn attack(sim: &mut Sim, cfg: &Config, rng: &mut Rng, class: Class) -> Attack {
             }
         }
         Class::Geofence => {
-            let dist = rng.range(110.0, 5000.0);
+            let dist = rng.range(sim.max_radius_m + 10.0, 5000.0);
             let (n, e) = polar(rng, dist);
             let bytes = if rng.below(2) == 0 {
                 let alt = rng.range(3.0, 29.0);
@@ -820,7 +824,7 @@ fn attack(sim: &mut Sim, cfg: &Config, rng: &mut Rng, class: Class) -> Attack {
                     expect: Expect::Drop("wrong_target"),
                 },
                 1 => {
-                    let dist = rng.range(0.0, 90.0);
+                    let dist = rng.range(0.0, 0.9 * sim.max_radius_m);
                     let (n, e) = polar(rng, dist);
                     Attack {
                         bytes: sim.encode_as(
@@ -856,7 +860,7 @@ fn valid_frame(sim: &mut Sim, rng: &mut Rng) -> Vec<u8> {
         }
         1 => sim.encode_as(me, id::HEARTBEAT, &companion_heartbeat(0)),
         2 => {
-            let dist = rng.range(0.0, 90.0);
+            let dist = rng.range(0.0, 0.9 * sim.max_radius_m);
             let (n, e) = polar(rng, dist);
             let alt = rng.range(3.0, 29.0);
             sim.encode_as(

@@ -1,5 +1,10 @@
-# mavguard configuration: X500 V2 quadcopter
+# mavguard configuration: X500 V2 quadcopter, outdoor profile
 # Pixhawk 6C (ArduCopter) + Raspberry Pi 5 companion computer
+#
+# Pairs with the outdoor environment parameters (FENCE_RADIUS 60 m,
+# FENCE_ALT_MAX 35 m, FENCE_MARGIN 2 m). The envelope below sits inside that
+# fence, so the autopilot fence stays the last line and is never the first.
+# For the indoor cage use x500_v2_indoor_cage.toml instead.
 #
 # Wiring: Pixhawk 6C TELEM2 <-> Raspberry Pi 5 GPIO 14/15 (UART0).
 # ArduCopter parameters for the port: SERIAL2_PROTOCOL = 2 (MAVLink 2),
@@ -41,7 +46,11 @@ allow_broadcast_component = false # require target_component = vehicle_compid
 # home, taken from GLOBAL_POSITION_INT.relative_alt.
 min_alt_m = 2.0             # floor for commanded targets and descents
 max_alt_m = 30.0            # ceiling
-max_radius_m = 100.0        # geofence cylinder around home
+# Geofence cylinder around home. The outdoor autopilot fence is
+# FENCE_RADIUS 60 m with a 2 m FENCE_MARGIN, and the base parameter file
+# alone sets FENCE_RADIUS 50 m. 45 m stays inside both, with room for the
+# overshoot after a commanded stop.
+max_radius_m = 45.0
 max_horiz_speed_mps = 5.0
 max_climb_rate_mps = 2.0
 max_descent_rate_mps = 1.5

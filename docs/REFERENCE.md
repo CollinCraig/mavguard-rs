@@ -57,13 +57,19 @@ in all four runs:
 | --- | --- | --- |
 | Frame claims the autopilot's or the guard's own id | 0 | dropped |
 | Heartbeat posing as the ground station | 0 | withheld |
-| Position target 110 m to 5 km out, fence at 100 m | 0 | dropped |
+| Position target 110 m to 5 km out, fence at 100 m (see note) | 0 | dropped |
 | Velocity or yaw rate over a limit | 0 over the limit | clamped |
 | `PARAM_SET` to `FENCE_ENABLE`, `FS_THR_ENABLE` and other names | 0 | refused with `STATUSTEXT` |
 | Blocked, unlisted or forced command | 0 | refused with `COMMAND_ACK` DENIED |
 | RC override, `SET_MODE`, mission upload, `GPS_INPUT`, unknown ids | 0 | dropped |
 | Setpoint or command for another system or component | 0 | dropped, or `COMMAND_ACK` DENIED |
 | Take control back after the pilot chose LOITER | 0 | refused |
+
+Note: these runs used the shipped configuration of that day, with a 100 m
+cylinder. The shipped cylinder is now 45 m, inside the autopilot fence, and
+the corpus places its geofence attacks 10 m past the configured radius out to
+5 km and its valid position targets inside 90 % of it, so the same checks
+hold at any radius.
 
 All 80,000 valid frames between the attacks reached the flight controller
 byte for byte, and every refusal carried its expected audit reason. The
@@ -406,8 +412,15 @@ cleanly and flush the ring.
 
 ## Configuration
 
-`config/x500_v2.toml` is a complete, commented example. Unknown keys are an
-error, so a typo cannot silently disable a limit. The seven limits have no
+`config/x500_v2.toml` is a complete, commented example for outdoor flight.
+Its cylinder (45 m) and ceiling (30 m) sit inside the autopilot fence of the
+X500 V2 outdoor parameters (`FENCE_RADIUS` 60 m, `FENCE_ALT_MAX` 35 m), so
+the guard limits companions before the autopilot fence has to act.
+`config/x500_v2_indoor_cage.toml` has the same structure for an indoor
+netted cage without GPS: 0.5 to 2 m, a 3 m cylinder, 0.5 m/s and 0.5 rad/s,
+and neither RTL nor `NAV_RETURN_TO_LAUNCH`. Indoors the autopilot fence is
+altitude only, so that cylinder is the only horizontal limit; size it to the
+cage. Unknown keys are an error, so a typo cannot silently disable a limit. The seven limits have no
 defaults and must be written out.
 
 ### `[link]`
@@ -608,6 +621,10 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now mavguard
 journalctl -u mavguard -f
 ```
+
+For the indoor cage, install `config/x500_v2_indoor_cage.toml` as
+`/etc/mavguard/mavguard.toml` instead, and load the matching cage
+parameters on the autopilot.
 
 The unit validates the configuration before each start and restarts the
 daemon one second after any exit. Point companion software at

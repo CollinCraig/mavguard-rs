@@ -160,15 +160,17 @@ The full list is in [Scope and limits](docs/REFERENCE.md#scope-and-limits).
 
 ## Configuration
 
-`config/x500_v2.toml` is a complete, commented example. Unknown keys are an
-error, so a typo can't silently disable a limit. The seven limits have no
-defaults and must be written out:
+`config/x500_v2.toml` is a complete, commented example for outdoor flight,
+sized inside the autopilot's own fence. `config/x500_v2_indoor_cage.toml` is
+the same file for an indoor netted cage (0.5 to 2 m, 3 m radius, 0.5 m/s, no
+RTL). Unknown keys are an error, so a typo can't silently disable a limit.
+The seven limits have no defaults and must be written out:
 
 ```toml
 [limits]
 min_alt_m = 2.0             # floor above home
 max_alt_m = 30.0            # ceiling
-max_radius_m = 100.0        # geofence cylinder around home
+max_radius_m = 45.0         # geofence cylinder around home
 max_horiz_speed_mps = 5.0
 max_climb_rate_mps = 2.0
 max_descent_rate_mps = 1.5

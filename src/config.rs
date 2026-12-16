@@ -733,6 +733,64 @@ dir = "audit"
         }
     }
 
+    /// M3: the outdoor cylinder sits inside the autopilot fence of the
+    /// bring-up parameters (FENCE_RADIUS 60 m outdoors, 50 m in the base
+    /// file) and the ceiling below FENCE_ALT_MAX 35 m.
+    #[test]
+    fn m3_shipped_outdoor_envelope_is_inside_the_autopilot_fence() {
+        let c = Config::from_toml(include_str!("../config/x500_v2.toml")).unwrap();
+        let lim = &c.guard.policy.limits;
+        assert!(lim.max_radius_m <= 50.0, "{}", lim.max_radius_m);
+        assert!(lim.max_alt_m < 35.0, "{}", lim.max_alt_m);
+    }
+
+    /// M3: the indoor cage profile loads and keeps the cage envelope.
+    #[test]
+    fn m3_indoor_cage_config_is_valid() {
+        let c = Config::from_toml(include_str!("../config/x500_v2_indoor_cage.toml")).unwrap();
+        let lim = &c.guard.policy.limits;
+        assert_eq!((lim.min_alt_m, lim.max_alt_m), (0.5, 2.0));
+        assert_eq!(lim.max_radius_m, 3.0);
+        assert_eq!(lim.max_horiz_speed_mps, 0.5);
+        assert_eq!(lim.max_climb_rate_mps, 0.5);
+        assert_eq!(lim.max_descent_rate_mps, 0.5);
+        assert!(lim.max_yaw_rate_rad_s <= 0.5);
+        assert!(lim.require_valid_telemetry);
+        assert!(lim.velocity_horizon_s >= 3.0);
+        let cmds = &c.guard.policy.commands;
+        // No GPS indoors: nothing the companion sends may ask for RTL.
+        assert!(!cmds.allowed_modes.contains(&6));
+        assert!(!cmds.allowed_modes.contains(&21));
+        assert!(!cmds.allow.contains(&cmd::NAV_RETURN_TO_LAUNCH));
+        assert!(!cmds.allowed_modes.contains(&c.guard.supervisor.guided_mode));
+        assert!(!cmds.allow_param_set);
+        assert_eq!(c.guard.supervisor.fallback_mode, 5);
+        assert_eq!(c.guard.supervisor.companion_sysid, Some(1));
+        assert_eq!(c.guard.supervisor.companion_compid, Some(191));
+        for ep in &c.companions {
+            assert!(ep.to_string().contains("127.0.0.1"), "{ep}");
+        }
+    }
+
+    /// Every configuration under config/ loads, including ones added later.
+    #[test]
+    fn every_shipped_config_loads() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("config");
+        let mut loaded = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                if let Err(e) = Config::load(&path) {
+                    panic!("{}: {e}", path.display());
+                }
+                loaded.push(path.file_name().unwrap().to_string_lossy().into_owned());
+            }
+        }
+        for name in ["x500_v2.toml", "x500_v2_indoor_cage.toml"] {
+            assert!(loaded.iter().any(|l| l == name), "{name} not found");
+        }
+    }
+
     #[test]
     fn limits_have_no_defaults() {
         for key in [

@@ -9,6 +9,7 @@
 #        --groups dialout mavguard
 #   sudo install -d -m 0755 /etc/mavguard
 #   sudo install -m 0644 config/x500_v2.toml /etc/mavguard/mavguard.toml
+#   (config/x500_v2_indoor_cage.toml instead for the indoor cage)
 #   sudo install -m 0644 deploy/mavguard.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now mavguard
