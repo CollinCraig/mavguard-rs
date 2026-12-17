@@ -1,14 +1,21 @@
 <!DOCTYPE html>
 <!--
-  Source for docs/assets/mavguard-preview.png. Limits come from the shipped
-  config/x500_v2.toml, behavior from README.md and docs/REFERENCE.md, and the
-  hardware readback from verification/hw_bench_pixhawk6c_20261214.txt.
-  Benchmark numbers live in docs/BENCHMARKS.md, not here.
-  Render at 1400x720, 2x scale:
+  Source for docs/assets/mavguard-preview.png. Same card family as
+  arduino-hil-bench/docs/assets/arduino-hil-bench-preview.png.
 
-    chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 \
-      --window-size=1400,720 --screenshot=docs/assets/mavguard-preview.png \
+  Every claim comes from the repo:
+    - envelope rows and limits: config/x500_v2.toml, docs/REFERENCE.md
+    - pilot override and silent companion: README.md
+    - FENCE_ENABLE read back: physical Pixhawk 6C bench run, docs/REFERENCE.md
+    - #![forbid(unsafe_code)] in src/lib.rs, rust-version 1.85 in Cargo.toml
+
+  Render at 1280x620, 1.5x scale, from the repository root:
+
+    chrome --headless=new --hide-scrollbars --force-device-scale-factor=1.5 \
+      --window-size=1280,620 --screenshot=docs/assets/mavguard-preview.png \
       docs/assets/mavguard-preview.html
+
+  Then re-save the PNG with Pillow so it holds only IHDR, IDAT and IEND.
 -->
 <html lang="en">
 <head>
@@ -16,160 +23,93 @@
 <title>mavguard-rs preview</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: 1400px; height: 720px; overflow: hidden; }
+  html, body { width: 1280px; height: 620px; overflow: hidden; }
   body {
-    background: #0b0b0b;
-    color: #e8e8e8;
+    background: #0b0d11; color: #e6edf3;
     font-family: "Segoe UI", "Inter", system-ui, sans-serif;
     padding: 34px 36px 0;
   }
   .mono { font-family: "Cascadia Mono", "Consolas", monospace; }
-  .muted { color: #a3a3a3; }
-  .dim { color: #7a7a7a; }
-
-  header { display: flex; justify-content: space-between; align-items: flex-start; }
-  h1 { font-size: 36px; font-weight: 700; letter-spacing: -0.3px; }
-  .sub { margin-top: 6px; font-size: 16px; color: #b5b5b5; }
-  .cmd { margin-top: 8px; font-size: 13.5px; color: #8fb8ff; }
-
-  .verdict {
-    display: flex; align-items: center; gap: 16px;
-    background: #161616; border: 1px solid #2e2e2e; border-radius: 12px;
-    padding: 12px 22px 12px 18px;
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
+  h1 { font-size: 40px; font-weight: 800; letter-spacing: -0.8px; line-height: 1.05; }
+  .sub { margin-top: 10px; font-size: 16px; color: #c5cedb; white-space: nowrap; }
+  .cmd { margin-top: 9px; font-size: 13.5px; color: #79a7ff; white-space: nowrap; }
+  .stack {
+    background: #13161c; border: 1px solid #262b33; border-radius: 12px;
+    padding: 14px 20px 12px; text-align: right; flex: none;
   }
-  .verdict .tick { color: #22c55e; font-size: 34px; font-weight: 700; line-height: 1; }
-  .label { font-size: 11.5px; letter-spacing: 1.4px; text-transform: uppercase; color: #a3a3a3; }
-  .verdict .big { font-size: 28px; font-weight: 700; line-height: 1.1; }
-  .verdict .note { font-size: 12.5px; color: #a3a3a3; white-space: nowrap; }
-
-  hr { border: 0; border-top: 1px solid #262626; margin: 22px 0 22px; }
+  .stack .label { color: #3b82f6; }
+  .stack .big { font-size: 19px; font-weight: 800; margin-top: 3px; white-space: nowrap; }
+  .stack .note { font-size: 12px; color: #9aa4b2; margin-top: 3px; white-space: nowrap; }
+  .label { font-size: 10.5px; font-weight: 700; letter-spacing: 1.3px; text-transform: uppercase; color: #9aa4b2; }
 
   .card {
-    background: #171717; border: 1px solid #2c2c2c; border-radius: 12px;
+    background: #12151b; border: 1px solid #262b33; border-radius: 12px;
     position: relative; overflow: hidden;
   }
-  .card::before {
-    content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px;
-    background: var(--accent, #3a3a3a);
+  .card::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; background: var(--accent); }
+  .blue { --accent: #3b82f6; } .teal { --accent: #14b8a6; } .green { --accent: #22c55e; }
+
+  .flow {
+    display: grid; grid-template-columns: 279px 27px 1fr 27px 279px;
+    margin-top: 28px; height: 292px;
   }
-  .red { --accent: #ef4444; }
-  .green { --accent: #22c55e; }
-  .blue { --accent: #3b82f6; }
-  .amber { --accent: #f59e0b; }
+  .flow .card { padding: 22px 19px 16px; }
+  .arrow { display: flex; align-items: center; justify-content: center; color: #6e7681; font-size: 15px; }
+  .title { font-size: 20px; font-weight: 700; margin: 9px 0 12px; white-space: nowrap; }
+  .list { font-size: 13.5px; color: #c5cedb; line-height: 1.75; }
+  .list .mono { font-size: 12.5px; color: #c5cedb; }
+  .list b { color: #e6edf3; font-weight: 600; }
+  .list .dim { color: #8b949e; }
 
-  .flow { display: grid; grid-template-columns: 250px 40px 1fr 40px 250px; align-items: stretch; }
-  .flow .card { padding: 18px 18px 16px; }
-  .arrow { display: flex; align-items: center; justify-content: center; color: #6b6b6b; font-size: 22px; }
-  .node-title { font-size: 21px; font-weight: 700; margin: 6px 0 8px; }
-  .node-list { font-size: 13.5px; color: #b5b5b5; line-height: 1.6; }
-
-  .guard-head { display: flex; justify-content: space-between; align-items: baseline; }
-  .stages { font-size: 12.5px; color: #9a9a9a; }
-  .rows { margin-top: 8px; }
+  .gate-head { display: flex; justify-content: space-between; align-items: baseline; }
+  .meta { font-size: 11.5px; color: #9aa4b2; white-space: nowrap; }
+  .rows { margin-top: -2px; }
   .row {
-    display: grid; grid-template-columns: 1fr 112px; align-items: center;
-    padding: 7px 0; border-top: 1px solid #262626; font-size: 13.5px;
+    display: grid; grid-template-columns: 1fr auto auto; gap: 14px; align-items: center;
+    min-height: 38px; padding: 5px 0; border-top: 1px solid #222731; font-size: 13.5px; color: #dbe2ea;
   }
   .row:first-child { border-top: 0; }
-  .row .mono { font-size: 12.5px; color: #d4d4d4; }
+  .row .rule { font-size: 12px; color: #9aa4b2; text-align: right; }
+  .row .mono { font-size: 12.5px; }
+  .row .dim { color: #8b949e; }
+  .row .second { display: block; font-size: 11.5px; color: #8b949e; margin-top: 1px; }
   .pill {
-    justify-self: end; font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px;
+    justify-self: end; font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.3px;
     border-radius: 999px; padding: 3px 10px; border: 1px solid; white-space: nowrap;
   }
-  .p-red { color: #f87171; border-color: #7f1d1d; background: #1f1111; }
-  .p-amber { color: #fbbf24; border-color: #78350f; background: #1f1709; }
-  .p-green { color: #4ade80; border-color: #14532d; background: #0f1d13; }
+  .p-red { color: #f87171; border-color: #6b2228; background: #2a1a1f; }
+  .p-amber { color: #fbbf24; border-color: #6b4a12; background: #261f10; }
+  .p-blue { color: #60a5fa; border-color: #1e3f73; background: #111c2e; }
+  .p-green { color: #4ade80; border-color: #1c5a33; background: #10231a; }
 
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 22px; }
-  .stats .card { padding: 16px 18px 14px; }
-  .value { font-size: 30px; font-weight: 700; margin: 6px 0 4px; letter-spacing: -0.3px; }
-  .value small { font-size: 15px; font-weight: 600; color: #b5b5b5; letter-spacing: 0; }
-  .detail { font-size: 13px; color: #a3a3a3; line-height: 1.45; }
-  .detail b { color: #e8e8e8; font-weight: 600; }
-
-  footer {
-    margin-top: 20px; font-size: 12px; line-height: 1.5; color: #8a8a8a;
-  }
-  footer .mono { font-size: 11.5px; color: #a3a3a3; }
+  .dense .title { margin: 7px 0 6px; }
+  .dense .row { min-height: 31px; padding: 2px 0; }
+  .bottom { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 28px; }
+  .bottom .card { padding: 22px 19px 16px; height: 117px; }
+  .bottom .head { font-size: 16.5px; font-weight: 700; margin: 8px 0 7px; white-space: nowrap; }
+  .bottom .desc { font-size: 13px; color: #b9c2cf; line-height: 1.45; }
+  .bottom .desc b { color: #e6edf3; font-weight: 600; }
+  .bottom .desc .mono { font-size: 12px; }
 </style>
 </head>
 <body>
   <header>
     <div>
       <h1>mavguard-rs</h1>
-      <div class="sub">MAVLink v2 safety supervisor between untrusted companion software and an ArduCopter flight controller.</div>
+      <div class="sub">MAVLink v2 safety supervisor between companion software and an ArduCopter flight controller.</div>
       <div class="cmd mono">$ cargo run --release --example bench_guard</div>
     </div>
-    <div class="verdict">
-      <div class="tick">&#10003;</div>
-      <div>
-        <div class="label">Adversarial corpus</div>
-        <div class="big">PASS</div>
-        <div class="note">no attack through, valid frames intact</div>
-      </div>
-    </div>
+    <div class="stack"><div class="label">Guard stack</div><div class="big">Rust &middot; MAVLink v2</div><div class="note">Pi 5 &middot; Pixhawk 6C &middot; no unsafe code</div></div>
   </header>
-
-  <hr>
-
   <section class="flow">
-    <div class="card red">
-      <div class="label">Untrusted</div>
-      <div class="node-title">Companion</div>
-      <div class="node-list">autonomy stack<br>agent tools<br>field console<br><span class="dim">TCP or UDP, loopback</span></div>
-    </div>
-    <div class="arrow">&#10140;</div>
-    <div class="card blue">
-      <div class="guard-head">
-        <div>
-          <div class="label">Safety envelope</div>
-          <div class="node-title">mavguard-rs</div>
-        </div>
-        <div class="stages">parse + CRC &rarr; supervisor &rarr; policy &rarr; audit</div>
-      </div>
-      <div class="rows">
-        <div class="row"><span>Position target outside the geofence cylinder <span class="dim">(45 m)</span></span><span class="pill p-red">DROPPED</span></div>
-        <div class="row"><span>Velocity or yaw rate over a limit <span class="dim">(5 m/s, 1 rad/s)</span></span><span class="pill p-amber">CLAMPED</span></div>
-        <div class="row"><span>Forced arm or disarm, fence disable, motor test</span><span class="pill p-red">ACK DENIED</span></div>
-        <div class="row"><span><span class="mono">PARAM_SET</span> <span class="mono">FENCE_ENABLE</span>, <span class="mono">FS_THR_ENABLE</span></span><span class="pill p-red">REFUSED</span></div>
-        <div class="row"><span>In-limit setpoint</span><span class="pill p-green">FORWARDED</span></div>
-      </div>
-    </div>
-    <div class="arrow">&#10140;</div>
-    <div class="card green">
-      <div class="label">Trusted</div>
-      <div class="node-title">Flight controller</div>
-      <div class="node-list">ArduCopter<br>Pixhawk 6C<br>telemetry back unchanged<br><span class="dim">serial, TCP or UDP</span></div>
-    </div>
+    <div class="card blue"><div class="label">Untrusted</div><div class="title">Companion</div><div class="list">autonomy stack<br>agent tools<br>field console<br><span class="dim">TCP or UDP, loopback</span></div></div>
+    <div class="arrow mono">-&gt;</div>
+    <div class="card teal"><div class="gate-head"><div class="label">Safety envelope</div><div class="meta">parse + CRC -&gt; supervisor -&gt; policy -&gt; audit</div></div><div class="title">mavguard-rs</div><div class="rows"><div class="row"><span>Position target outside the geofence cylinder <span class="dim">(45 m)</span></span><span></span><span class="pill p-red">DROPPED</span></div><div class="row"><span>Velocity or yaw rate over a limit <span class="dim">(5 m/s, 1 rad/s)</span></span><span></span><span class="pill p-blue">CLAMPED</span></div><div class="row"><span>Forced arm or disarm, fence disable, motor test</span><span></span><span class="pill p-red">ACK DENIED</span></div><div class="row"><span><span class="mono">PARAM_SET FENCE_ENABLE, FS_THR_ENABLE</span></span><span></span><span class="pill p-red">REFUSED</span></div><div class="row"><span>In-limit setpoint</span><span></span><span class="pill p-green">FORWARDED</span></div></div></div>
+    <div class="arrow mono">-&gt;</div>
+    <div class="card green"><div class="label">Trusted</div><div class="title">Flight controller</div><div class="list">ArduCopter<br>Pixhawk 6C<br>telemetry back unchanged<br><span class="dim">serial, TCP or UDP</span></div></div>
   </section>
-
-  <section class="stats">
-    <div class="card green">
-      <div class="label">Pilot override</div>
-      <div class="value">Pilot wins</div>
-      <div class="detail">Once a fresh heartbeat shows a mode other than GUIDED, <b>companion control is refused</b>, including a request to go back.</div>
-    </div>
-    <div class="card blue">
-      <div class="label">Companion goes silent</div>
-      <div class="value">LOITER <small>then LAND</small></div>
-      <div class="detail">Zero-velocity setpoint, then a mode change only while the newest heartbeat is <b>at most 500 ms old</b>. The autopilot's Lua watchdog backs it up.</div>
-    </div>
-    <div class="card green">
-      <div class="label">Physical Pixhawk 6C, props off</div>
-      <div class="value">Read back <small>from the autopilot</small></div>
-      <div class="detail"><span class="mono">PARAM_SET FENCE_ENABLE=0</span> refused, and a fresh read showed <b>FENCE_ENABLE still 1</b>.</div>
-    </div>
-    <div class="card amber">
-      <div class="label">Not covered</div>
-      <div class="value">One link <small>unflown</small></div>
-      <div class="detail">A second telemetry port or USB bypasses it. <b>Not flight tested</b>; TELEM2 UART wiring still pending.</div>
-    </div>
-  </section>
-
-  <footer>
-    Tested in ArduCopter SITL and on a physical Pixhawk 6C over USB (ArduCopter 4.7.3, no props, no motors, no battery), from a Windows PC and natively on a Raspberry Pi 5.
-    It filters commands; it does not fly. Keep the autopilot's own fence and failsafes on and a pilot on the sticks.
-    Benchmark timings and corpus counts: <span class="mono">docs/BENCHMARKS.md</span>
-  </footer>
+  <section class="bottom"><div class="card blue"><div class="label">Pilot override</div><div class="head">Pilot wins</div><div class="desc">Once a fresh heartbeat shows a mode other than GUIDED, <b>companion control is refused</b>.</div></div><div class="card teal"><div class="label">Companion goes silent</div><div class="head">LOITER, then LAND</div><div class="desc">Zero-velocity setpoint, then a mode change only while the newest heartbeat is <b>at most 500 ms old</b>.</div></div><div class="card green"><div class="label">Pixhawk 6C, props off</div><div class="head">FENCE_ENABLE stays 1</div><div class="desc"><span class="mono">PARAM_SET FENCE_ENABLE=0</span> refused, and a fresh read from the autopilot still showed <b>1</b>.</div></div></section>
 </body>
 </html>

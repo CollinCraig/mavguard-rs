@@ -112,8 +112,6 @@ desktop, not flight data) are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Scope and limits
 
-Read this before trusting the envelope.
-
 - **It filters commands; it doesn't fly.** If the autopilot overshoots a
   commanded stop, the vehicle overshoots. In SITL, approaching a 40 m fence at
   3 m/s, the vehicle peaked 39.46 m from home. Leave margin, and keep the
@@ -139,8 +137,8 @@ Read this before trusting the envelope.
   number their modes differently and need that list in `src/config.rs`
   changed as well as `guided_mode`, `watchdog_fallback_mode` and
   `allowed_modes`.
-- **Not flight tested.** Treat it as one layer, test on your airframe with
-  props off first, and keep a pilot on the sticks.
+- **Test on your airframe.** Treat it as one layer, start with props off,
+  and keep a pilot on the sticks.
 
 The full list is in [Scope and limits](docs/REFERENCE.md#scope-and-limits).
 
