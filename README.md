@@ -1,4 +1,4 @@
-# mavguard-rs
+# Onboard MAVLink Safety Proxy (mavguard-rs)
 
 [![CI](https://github.com/CollinCraig/mavguard-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/CollinCraig/mavguard-rs/actions/workflows/ci.yml)
 
