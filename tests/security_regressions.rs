@@ -15,6 +15,7 @@ use mavguard::guard::{Guard, Output};
 use mavguard::mavlink_v2::{encode, Frame, Header, Parser};
 use mavguard::messages::*;
 use mavguard::policy::{fence_velocity, HomeSource, PolicyEngine, Verdict};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -610,16 +611,17 @@ async fn mg8_byte_flood_from_one_peer_does_not_lock_out_the_companion() {
     )
     .await;
     let cs = comp.sender();
-    let offered = Arc::new(AtomicU64::new(0));
-    let offered_by_companion = offered.clone();
+    // Setpoints are numbered in `time_boot_ms`, so that each one offered can be
+    // matched with its arrival at the flight controller.
+    let next_setpoint = Arc::new(AtomicU64::new(0));
+    let numbers = next_setpoint.clone();
     tokio::spawn(async move {
         loop {
             cs.send(id::HEARTBEAT, &companion_heartbeat());
-            cs.send(
-                id::SET_POSITION_TARGET_LOCAL_NED,
-                &velocity_setpoint(1.0, 0.0, 0.0),
-            );
-            offered_by_companion.fetch_add(1, Ordering::Relaxed);
+            let mut setpoint = velocity_setpoint(1.0, 0.0, 0.0);
+            let n = numbers.fetch_add(1, Ordering::Relaxed) as u32;
+            setpoint[..4].copy_from_slice(&n.to_le_bytes());
+            cs.send(id::SET_POSITION_TARGET_LOCAL_NED, &setpoint);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
@@ -649,20 +651,25 @@ async fn mg8_byte_flood_from_one_peer_does_not_lock_out_the_companion() {
         });
     }
     let window = Duration::from_millis(2500);
-    let offered_before = offered.load(Ordering::Relaxed);
-    let frames = fc.collect_for(window).await;
-    let offered = (offered.load(Ordering::Relaxed) - offered_before) as usize;
+    let first = next_setpoint.load(Ordering::Relaxed);
+    let mut frames = fc.collect_for(window).await;
+    let offered = first..next_setpoint.load(Ordering::Relaxed);
+    // The flood goes on while the last ones offered in the window arrive.
+    frames.extend(fc.collect_for(Duration::from_millis(500)).await);
     flooding.store(false, Ordering::Relaxed);
     let _ = stop_tx.send(());
     let _ = join.await;
 
     let sent = flooded.load(Ordering::Relaxed);
-    let setpoints = frames
+    let arrived: BTreeSet<u64> = frames
         .iter()
         .filter(|(_, f)| {
             f.msgid == id::SET_POSITION_TARGET_LOCAL_NED && (f.sysid, f.compid) == COMPANION
         })
-        .count();
+        .map(|(_, f)| SetPositionTargetLocalNed::decode(&f.payload_padded()).time_boot_ms as u64)
+        .collect();
+    let setpoints = offered.clone().filter(|n| arrived.contains(n)).count();
+    let offered = offered.count();
     let events = sink.events();
     let count = |kind: Kind, reason: &str| {
         events
