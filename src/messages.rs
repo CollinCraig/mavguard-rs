@@ -199,6 +199,12 @@ impl Heartbeat {
     pub fn armed(&self) -> bool {
         self.base_mode & MAV_MODE_FLAG_SAFETY_ARMED != 0
     }
+
+    /// The flight mode, or `None` when the sender did not set
+    /// `MAV_MODE_FLAG_CUSTOM_MODE_ENABLED`: `custom_mode` then has no meaning.
+    pub fn flight_mode(&self) -> Option<u32> {
+        (self.base_mode & MAV_MODE_FLAG_CUSTOM_MODE_ENABLED != 0).then_some(self.custom_mode)
+    }
 }
 
 /// GLOBAL_POSITION_INT (id 33).

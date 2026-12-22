@@ -22,6 +22,10 @@
 //! [`LinkEvent::Refused`], so another process on the host cannot speak as the
 //! autopilot or receive the traffic meant for it.
 //!
+//! Outbound data can also be cancelled ([`LinkHandle::cancel_queued`]): when
+//! the pilot takes over, a fallback command that is still waiting for the link
+//! must not go out after all.
+//!
 //! Outbound data queued while a link is disconnected is discarded, never
 //! replayed: a setpoint that was valid a second ago must not be delivered
 //! after a reconnect.
@@ -31,11 +35,11 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{sleep, timeout, Instant};
 
 /// Default UART speed (Pixhawk TELEM2 high-rate companion link).
@@ -250,21 +254,38 @@ struct Queued {
     item: Outbound,
 }
 
+/// The numbering both lanes of a link share.
+#[derive(Debug)]
+struct LaneOrder {
+    /// Number of the next item. Held locked while the item is put in its
+    /// lane, so that numbers and queue order can never disagree.
+    next: Mutex<u64>,
+    /// Items numbered below this are cancelled.
+    cancelled: watch::Sender<u64>,
+}
+
 /// Sending side of one outbound lane of a link.
 ///
 /// Both lanes of a link number their items from one shared counter, so the
 /// writer can tell which normal frames are older than an urgent one.
-#[derive(Debug, Clone)]
+///
+/// Invariant: within a lane, items are queued in the order of their numbers.
+/// The writer relies on it when it throws away what an urgent frame or a
+/// cancellation has overtaken, because it stops at the first newer item. Each
+/// lane therefore has one sender, which cannot be cloned, and taking a number
+/// and queueing the item are one step under a lock, so callers that share a
+/// link between threads cannot interleave the two either.
+#[derive(Debug)]
 pub struct LaneSender {
     tx: mpsc::Sender<Queued>,
-    order: Arc<AtomicU64>,
+    order: Arc<LaneOrder>,
 }
 
 impl LaneSender {
     /// Queue `item`, or fail at once when the lane is full or the link is
     /// gone.
     pub fn try_send(&self, item: Outbound) -> Result<(), mpsc::error::TrySendError<()>> {
-        self.tx.try_reserve()?.send(self.stamp(item));
+        self.enqueue(self.tx.try_reserve()?, item);
         Ok(())
     }
 
@@ -272,15 +293,20 @@ impl LaneSender {
     pub async fn send(&self, item: Outbound) -> Result<(), mpsc::error::SendError<()>> {
         // The number is taken once there is room, so it reflects when the
         // item was queued and not when the wait began.
-        self.tx.reserve().await?.send(self.stamp(item));
+        self.enqueue(self.tx.reserve().await?, item);
         Ok(())
     }
 
-    fn stamp(&self, item: Outbound) -> Queued {
-        Queued {
-            order: self.order.fetch_add(1, Ordering::Relaxed),
-            item,
-        }
+    fn enqueue(&self, room: mpsc::Permit<'_, Queued>, item: Outbound) {
+        let mut next = self.order.lock();
+        room.send(Queued { order: *next, item });
+        *next += 1;
+    }
+}
+
+impl LaneOrder {
+    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.next.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -302,6 +328,7 @@ struct OutQueue {
     /// First normal frame newer than the last urgent one, taken off the lane
     /// while the older ones were thrown away. Goes out before `normal`.
     held: Option<Queued>,
+    cancelled: watch::Receiver<u64>,
 }
 
 impl OutQueue {
@@ -309,7 +336,11 @@ impl OutQueue {
     fn new(normal: usize, urgent: usize) -> (LaneSender, LaneSender, OutQueue) {
         let (normal_tx, normal) = mpsc::channel(normal);
         let (urgent_tx, urgent) = mpsc::channel(urgent);
-        let order = Arc::new(AtomicU64::new(0));
+        let (cancel_tx, cancelled) = watch::channel(0);
+        let order = Arc::new(LaneOrder {
+            next: Mutex::new(0),
+            cancelled: cancel_tx,
+        });
         let lane = |tx| LaneSender {
             tx,
             order: order.clone(),
@@ -318,41 +349,58 @@ impl OutQueue {
             urgent,
             normal,
             held: None,
+            cancelled,
         };
         (lane(normal_tx), lane(urgent_tx), queue)
     }
 
     /// Next outbound item, urgent lane first. `None` once the daemon has
     /// dropped the link handle and both lanes are empty.
+    ///
+    /// Cancel safe: nothing is lost when the future is dropped.
     async fn recv(&mut self) -> Option<Outbound> {
+        self.recv_queued().await.map(|m| m.item)
+    }
+
+    /// Like [`OutQueue::recv`], keeping the item's number.
+    async fn recv_queued(&mut self) -> Option<Queued> {
+        loop {
+            let m = self.next().await?;
+            if m.order >= *self.cancelled.borrow() {
+                return Some(m);
+            }
+        }
+    }
+
+    /// Next item, cancelled or not.
+    async fn next(&mut self) -> Option<Queued> {
         if let Ok(m) = self.urgent.try_recv() {
             return Some(self.overtake(m));
         }
         if let Some(m) = self.held.take() {
-            return Some(m.item);
+            return Some(m);
         }
         tokio::select! {
             biased;
             Some(m) = self.urgent.recv() => Some(self.overtake(m)),
             m = self.normal.recv() => match m {
-                Some(m) => Some(m.item),
+                Some(m) => Some(m),
                 // Both senders live in the same handle. Deliver whatever is
                 // still waiting in the urgent lane before reporting the end.
-                None => self.urgent.recv().await.map(|m| m.item),
+                None => self.urgent.recv().await,
             },
         }
     }
 
-    /// Throw away the normal frames queued before `urgent` and return its
-    /// item.
-    fn overtake(&mut self, urgent: Queued) -> Outbound {
+    /// Throw away the normal frames queued before `urgent` and return it.
+    fn overtake(&mut self, urgent: Queued) -> Queued {
         while self.held.as_ref().is_none_or(|m| m.order < urgent.order) {
             self.held = self.normal.try_recv().ok();
             if self.held.is_none() {
                 break;
             }
         }
-        urgent.item
+        urgent
     }
 
     /// Throw away everything queued in both lanes.
@@ -375,6 +423,28 @@ pub struct LinkHandle {
     pub local_addr: Option<SocketAddr>,
     /// Endpoint this link was opened from.
     pub endpoint: Endpoint,
+}
+
+impl LinkHandle {
+    /// Cancel everything queued in both lanes so far. The writer throws it
+    /// away instead of sending it, and gives up on a frame it has already
+    /// taken as long as the link has not accepted any of its bytes. What the
+    /// operating system has taken is beyond recall. Items queued after this
+    /// call are not affected.
+    pub fn cancel_queued(&self) {
+        let order = &self.urgent.order;
+        let next = order.lock();
+        order.cancelled.send_replace(*next);
+    }
+}
+
+/// Resolves once item number `order` is cancelled.
+async fn until_cancelled(cancelled: &mut watch::Receiver<u64>, order: u64) {
+    let link_gone = cancelled.wait_for(|below| order < *below).await.is_err();
+    if link_gone {
+        // Nobody is left who could cancel it.
+        std::future::pending::<()>().await;
+    }
 }
 
 /// Which remote parties a UDP link accepts.
@@ -540,9 +610,25 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (rd, mut wr) = tokio::io::split(stream);
+    let mut cancelled = out_rx.cancelled.clone();
     let write = async {
-        while let Some(out) = out_rx.recv().await {
-            if let Err(e) = wr.write_all(&out.bytes).await {
+        while let Some(out) = out_rx.recv_queued().await {
+            let bytes = &out.item.bytes;
+            // A stream that takes nothing can hold a frame here for as long
+            // as it likes. Until its first byte is accepted the frame can
+            // still be cancelled; after that it has to be finished, or the
+            // other side would read the next frame as the rest of this one.
+            let first = tokio::select! {
+                biased;
+                _ = until_cancelled(&mut cancelled, out.order) => continue,
+                n = wr.write(bytes) => n,
+            };
+            let sent = match first {
+                Ok(0) if !bytes.is_empty() => Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => wr.write_all(&bytes[n..]).await,
+                Err(e) => Err(e),
+            };
+            if let Err(e) = sent {
                 return Some(format!("write error: {e}"));
             }
         }
@@ -993,6 +1079,114 @@ mod tests {
             assert_eq!(&*queue.recv().await.unwrap().bytes, frame);
         }
         assert!(queue.recv().await.is_none());
+    }
+
+    fn handle(out: LaneSender, urgent: LaneSender) -> LinkHandle {
+        LinkHandle {
+            out,
+            urgent,
+            local_addr: None,
+            endpoint: "tcp://127.0.0.1:1".parse().unwrap(),
+        }
+    }
+
+    /// The pilot takes over while a fallback command waits in the queue.
+    #[tokio::test]
+    async fn cancelled_frames_are_never_delivered() {
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(8, URGENT_QUEUE);
+        let link = handle(normal_tx, urgent_tx);
+        // One normal frame is newer than an urgent one and gets set aside.
+        link.urgent.try_send(outbound(b"stop")).unwrap();
+        link.out.try_send(outbound(b"hb")).unwrap();
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"stop");
+        link.out.try_send(outbound(b"n")).unwrap();
+        link.urgent.try_send(outbound(b"LOITER")).unwrap();
+        link.out.try_send(outbound(b"n")).unwrap();
+        link.cancel_queued();
+        // What comes after the cancellation is delivered, in order.
+        link.out.try_send(outbound(b"new1")).unwrap();
+        link.out.try_send(outbound(b"new2")).unwrap();
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"new1");
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"new2");
+        // A new stop is not touched by the old cancellation.
+        link.urgent.try_send(outbound(b"stop2")).unwrap();
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"stop2");
+        link.urgent.try_send(outbound(b"LOITER")).unwrap();
+        link.cancel_queued();
+        drop(link);
+        assert!(queue.recv().await.is_none());
+    }
+
+    /// The writer has taken a fallback command off the queue, but the stream
+    /// accepts nothing. Cancelling must reach that frame too, and must not
+    /// cut the one that is already partly written.
+    #[tokio::test]
+    async fn cancelling_reaches_the_frame_waiting_in_the_writer() {
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(8, URGENT_QUEUE);
+        let link = handle(normal_tx, urgent_tx);
+        // Room for the first frame exactly, then the stream is stuck.
+        let (near, mut far) = tokio::io::duplex(4);
+        let (etx, _erx) = mpsc::channel(16);
+        let pump =
+            tokio::spawn(async move { pump_stream(near, 1, FC_TEST_LINK, &etx, &mut queue).await });
+        let settle = || async {
+            // Single-threaded runtime: the pump runs until it blocks.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+        };
+        link.out.try_send(outbound(b"full")).unwrap();
+        settle().await;
+        link.urgent.try_send(outbound(b"LOITER")).unwrap();
+        settle().await;
+        assert_eq!(
+            link.urgent.tx.capacity(),
+            URGENT_QUEUE,
+            "the writer holds the frame"
+        );
+        link.cancel_queued();
+        settle().await;
+        link.out.try_send(outbound(b"after")).unwrap();
+        settle().await;
+        let mut got = [0u8; 9];
+        timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(&got, b"fullafter");
+
+        // A frame the stream has started to take is finished.
+        link.out.try_send(outbound(b"0123456789")).unwrap();
+        settle().await;
+        link.cancel_queued();
+        link.out.try_send(outbound(b"next")).unwrap();
+        let mut got = [0u8; 14];
+        timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(&got, b"0123456789next");
+        drop(link);
+        assert_eq!(timeout(T, pump).await.unwrap().unwrap(), None);
+    }
+
+    /// Callers on several threads share one link. Whatever the interleaving,
+    /// each lane must hold its items in the order of their numbers.
+    #[test]
+    fn numbers_and_queue_order_agree_under_concurrent_senders() {
+        const PER_THREAD: usize = 2000;
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(4 * PER_THREAD, 4 * PER_THREAD);
+        std::thread::scope(|s| {
+            for i in 0..4 {
+                let lane = if i % 2 == 0 { &normal_tx } else { &urgent_tx };
+                s.spawn(move || {
+                    for _ in 0..PER_THREAD {
+                        lane.try_send(outbound(b"x")).unwrap();
+                    }
+                });
+            }
+        });
+        for lane in [&mut queue.normal, &mut queue.urgent] {
+            let mut last = None;
+            while let Ok(m) = lane.try_recv() {
+                assert!(last < Some(m.order), "{last:?} before {}", m.order);
+                last = Some(m.order);
+            }
+        }
     }
 
     #[tokio::test]

@@ -114,6 +114,13 @@ pub enum Output {
     /// watchdog's zero-velocity setpoint and fallback mode command), so that
     /// a flood of forwarded companion traffic cannot delay or drop them.
     ToFcUrgent(Vec<u8>),
+    /// Throw away every [`Output::ToFc`] and [`Output::ToFcUrgent`] frame
+    /// returned before this one that has not been sent yet. Returned when the
+    /// vehicle leaves guided mode or disarms: a fallback command still in the
+    /// queue would override the mode the pilot just chose. The guard has
+    /// already removed such frames from the vector it was given, so this is
+    /// about frames handed to the link earlier.
+    CancelToFc,
     /// Send to one companion peer, or to all when `peer` is `None`.
     ToCompanion {
         /// Destination peer.
@@ -1233,6 +1240,27 @@ impl Guard {
     fn apply_actions(&mut self, actions: Vec<Action>, now_ms: u64, out: &mut Vec<Output>) {
         for action in actions {
             match action {
+                Action::CancelPending => {
+                    let mut stops = 0u32;
+                    out.retain(|o| match o {
+                        Output::ToFcUrgent(_) => {
+                            stops += 1;
+                            false
+                        }
+                        Output::ToFc(_) => false,
+                        Output::CancelToFc | Output::ToCompanion { .. } => true,
+                    });
+                    out.push(Output::CancelToFc);
+                    if stops > 0 {
+                        // Their WATCHDOG_TRIP record is already written and
+                        // says they were sent.
+                        self.system_event(
+                            now_ms,
+                            "queued_fallback_cancelled",
+                            json!({"frames": stops}),
+                        );
+                    }
+                }
                 Action::SendZeroVelocity => {
                     let sp = SetPositionTargetLocalNed {
                         time_boot_ms: now_ms as u32,
@@ -2167,8 +2195,10 @@ pub(crate) mod tests {
     #[test]
     fn setpoint_is_dropped_when_telemetry_is_stale() {
         let mut r = Rig::flying();
-        r.now = 1400;
-        r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        for now in [400, 800, 1200, 1400] {
+            r.now = now;
+            r.companion(id::HEARTBEAT, &hb(0, false).encode());
+        }
         r.fc(id::HEARTBEAT, &hb(4, true).encode());
         r.now = 1600;
         assert!(r
@@ -2627,6 +2657,8 @@ pub(crate) mod tests {
     #[test]
     fn m1_control_is_refused_on_a_stale_vehicle_heartbeat() {
         let mut r = Rig::flying();
+        r.now = 300;
+        r.companion(id::HEARTBEAT, &hb(0, false).encode());
         r.now = 600;
         r.fc(id::GLOBAL_POSITION_INT, &gpi_at(0.0, 0.0, 10.0, 0).encode());
         r.companion(id::HEARTBEAT, &hb(0, false).encode());

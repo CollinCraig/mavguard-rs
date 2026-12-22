@@ -451,6 +451,7 @@ impl Daemon {
     fn dispatch(&mut self, out: &mut Vec<Output>) {
         for o in out.drain(..) {
             match o {
+                Output::CancelToFc => self.fc.cancel_queued(),
                 Output::ToFcUrgent(bytes) => {
                     let msg = Outbound {
                         peer: None,
@@ -625,6 +626,53 @@ mod tests {
                 .count();
             assert_eq!(restored, expected, "last mode {last_mode}");
         }
+    }
+
+    /// A cancel from the guard reaches frames the daemon already handed to
+    /// the link, and nothing that follows it.
+    #[tokio::test]
+    async fn cancel_output_recalls_frames_already_handed_to_the_link() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let text = include_str!("../config/x500_v2.toml");
+        let mut cfg = Config::from_toml(text).unwrap();
+        cfg.fc = format!("tcp://127.0.0.1:{port}").parse().unwrap();
+        cfg.companions = vec!["tcp-listen://127.0.0.1:0".parse().unwrap()];
+        let audit = Box::new(crate::audit::MemorySink::new());
+        let mut d = Daemon::bind(&cfg, audit).await.unwrap();
+        let (mut fc, _) = listener.accept().await.unwrap();
+        // What is queued before the link is up is discarded, so wait for it.
+        let mut byte = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                d.dispatch(&mut vec![Output::ToFc(b"-".to_vec())]);
+                let read = fc.read_exact(&mut byte);
+                if tokio::time::timeout(Duration::from_millis(50), read)
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("link comes up");
+        // No await in between: the writer cannot run before the cancel.
+        d.dispatch(&mut vec![
+            Output::ToFc(b"setpoint".to_vec()),
+            Output::ToFcUrgent(b"LOITER".to_vec()),
+        ]);
+        d.dispatch(&mut vec![
+            Output::CancelToFc,
+            Output::ToFc(b"after".to_vec()),
+        ]);
+        let mut got = [0u8; 5];
+        tokio::time::timeout(Duration::from_secs(5), fc.read_exact(&mut got))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&got, b"after");
     }
 
     #[test]

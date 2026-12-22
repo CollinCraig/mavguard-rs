@@ -339,7 +339,7 @@ impl World {
             let (bytes, urgent) = match o {
                 Output::ToFc(b) => (b, false),
                 Output::ToFcUrgent(b) => (b, true),
-                Output::ToCompanion { .. } => continue,
+                Output::CancelToFc | Output::ToCompanion { .. } => continue,
             };
             let f = parse(bytes);
             let from_companion = (f.sysid, f.compid) == COMPANION;

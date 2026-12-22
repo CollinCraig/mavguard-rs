@@ -264,7 +264,7 @@ pub fn to_fc(out: &[Output]) -> Vec<&[u8]> {
     out.iter()
         .filter_map(|o| match o {
             Output::ToFc(b) | Output::ToFcUrgent(b) => Some(b.as_slice()),
-            Output::ToCompanion { .. } => None,
+            Output::CancelToFc | Output::ToCompanion { .. } => None,
         })
         .collect()
 }
