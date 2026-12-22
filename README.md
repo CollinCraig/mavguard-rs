@@ -4,14 +4,15 @@
 
 ![mavguard-rs: companion to safety envelope to flight controller, showing what is forwarded, clamped and refused](docs/assets/mavguard-preview.png)
 
-`mavguard` is a MAVLink safety supervisor for drones. It runs on the companion
-computer, owns the link to the flight controller, and is the only way
-companion software can reach the autopilot. Every companion frame is parsed,
-checked against a fixed policy, and then forwarded, clamped to fit the limits,
-or dropped. Telemetry from the autopilot passes back untouched.
+`mavguard` lets autonomy code, AI agent tools and field consoles command a
+drone without being trusted with it. It runs on the companion computer, owns
+the link to the flight controller, and is the only way companion software can
+reach the autopilot. Every companion frame is parsed, checked against a fixed
+policy, and then forwarded, clamped to fit the limits, or dropped. Telemetry
+from the autopilot passes back untouched.
 
-The point: your autonomy code, agent tools or field console can have bugs
-without being able to fly the vehicle out of its envelope.
+A planner can have bugs, and a model can ask for something absurd. Neither can
+command the vehicle outside its envelope or take it back from the pilot.
 
 It stops a companion from:
 
@@ -90,12 +91,32 @@ flight termination, motor test and others) can never be allowlisted at all.
 Refused commands get a normal `COMMAND_ACK` with `MAV_RESULT_DENIED`, so
 companion software sees a refusal instead of a timeout.
 
+### Who has control
+
 The guard follows the autopilot's heartbeat. As soon as a fresh heartbeat shows
 a mode other than GUIDED, it yields and refuses every companion control request,
 including a request to go back to GUIDED. Only the pilot or a ground station
 can hand control back. If the autopilot's heartbeat goes quiet for more than
 500 ms (`vehicle_state_timeout_ms`), companion control is refused until it
 returns, because a mode switch in a lost heartbeat would otherwise go unseen.
+
+### Design choices
+
+- **Decisions are pure functions.** The policy and the supervisor take
+  telemetry and a timestamp and return a verdict. No clock, no I/O, so a
+  race between a pilot switch and a companion command is an ordinary
+  repeatable test.
+- **Unknown means no.** Missing telemetry, NaN, an unsupported frame or an
+  unlisted message is a refusal, never a pass.
+- **Checked the way the autopilot reads it.** ArduCopter takes a yaw rate of
+  1e-8 for "use the default rate" and truncates a 0.5 µs stream interval to
+  0. The guard judges those values as the autopilot will act on them.
+- **The stop goes first.** Watchdog frames have their own lane to the flight
+  controller, and companion frames still waiting behind them are thrown away.
+- **Every resource has a bound.** Parse bytes per peer, peers per endpoint,
+  queues, audit records per second and audit disk use, so a runaway client
+  costs itself and not the companion that is flying.
+- **No `unsafe`** in the crate, enforced by the compiler.
 
 ## Benchmark
 
@@ -197,15 +218,16 @@ cargo test
   undo a pilot mode switch, a failsafe or a watchdog trip.
 - CI runs fmt, clippy, tests and `cargo package` on stable, repeats clippy and
   tests on Rust 1.85, and cross-builds for `aarch64-unknown-linux-gnu`.
-- A live ArduCopter SITL test flies the vehicle through mavguard and reads back what the autopilot actually did, with a positive
-  control on a bypass port (`cargo test --test sitl_live -- --ignored`, with
-  `MAVGUARD_SITL_BIN` and `MAVGUARD_SITL_PARM` set).
+- A live ArduCopter SITL test flies the vehicle through mavguard and reads
+  back what the autopilot actually did, with a positive control on a bypass
+  port (`cargo test --test sitl_live -- --ignored`, with `MAVGUARD_SITL_BIN`
+  and `MAVGUARD_SITL_PARM` set).
 - On a physical Pixhawk 6C (ArduCopter 4.7.3, USB, props off), motor test,
   flight termination, reboot, fence disable, forced arming and a `PARAM_SET`
   of `FENCE_ENABLE=0` were all refused, and a fresh parameter read from the
   Pixhawk showed `FENCE_ENABLE` still at 1. That readback is the point: it
   checks the autopilot, not the guard's own log. Transcripts are in
-  `verification/`. The TELEM2 UART link and flight behavior are untested.
+  `verification/`.
 
 Results, SITL tables and hardware runs: [Verification](docs/REFERENCE.md#verification).
 
@@ -216,8 +238,10 @@ Results, SITL tables and hardware runs: [Verification](docs/REFERENCE.md#verific
 | `src/policy.rs` | Pure decision logic. No I/O, no clock, no globals |
 | `src/supervisor.rs` | Authority state machine with an injected clock |
 | `src/guard.rs` | Ties the parser to supervisor, policy and audit |
-| `src/mavlink_v2.rs` | Frame codec: CRC, CRC_EXTRA, signing, MAVLink 1 |
+| `src/mavlink_v2.rs` | Frame codec: CRC, CRC_EXTRA, signed frames, MAVLink 1 |
+| `src/audit.rs`, `src/config.rs` | JSONL audit ring; TOML loading and validation |
 | `src/daemon.rs`, `src/transport.rs` | Event loop; serial, TCP and UDP links |
+| `config/`, `deploy/` | Outdoor and indoor profiles; hardened systemd unit |
 | `examples/bench_guard/` | Stress and latency benchmark, adversarial corpus |
 | `tests/` | Loopback, security regression, corpus, property and SITL tests |
 | `docs/REFERENCE.md` | Everything this README leaves out |

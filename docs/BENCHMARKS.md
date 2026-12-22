@@ -42,10 +42,10 @@ corpus in `tests/adversarial_corpus.rs` with fewer frames.
   latency, not throughput.
 - This is software on one desktop, not flight data.
 
-## Check counts as of 2026-12-16
+## Check counts
 
-- `cargo test`: 278 passed, 0 failed, on Windows 11 with Rust 1.100.1
-  (2026-12-16). CI repeats the suite on Rust 1.85.
+- `cargo test`: 284 passed, 0 failed, on Windows 11 with Rust 1.100.1 and
+  again with Rust 1.85.0 (2026-12-22).
 - Live ArduCopter SITL (`cargo test --test sitl_live -- --ignored`): 33 of 33
   checks.
 - Physical Pixhawk 6C over USB, props off: 6 of 6 dangerous requests refused,

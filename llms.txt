@@ -1,8 +1,8 @@
 # mavguard-rs
 
-Install the mavguard CLI with stable Rust:
+Install the mavguard CLI (Rust 1.85 or newer):
 
-    cargo install --git https://github.com/CollinCraig/mavguard-rs
+    cargo install --locked --git https://github.com/CollinCraig/mavguard-rs
 
 mavguard filters MAVLink commands between companion software and an ArduCopter
 flight controller. It can forward, clamp or deny a request. Autopilot telemetry
@@ -50,6 +50,8 @@ wiring and flight tests are pending.
 - src/daemon.rs and src/transport.rs run the event loop and serial, TCP and UDP links.
 - src/mavlink_v2.rs decodes frames. src/guard.rs connects the codec, supervisor, policy and audit log.
 - src/policy.rs evaluates commands and setpoints. src/supervisor.rs tracks control authority.
+- src/config.rs loads and validates the TOML file. src/audit.rs writes the JSONL audit ring.
+- config/ holds the outdoor and indoor profiles. deploy/mavguard.service is the systemd unit.
 - tests/loopback.rs exercises the daemon over sockets. tests/sitl_live.rs drives ArduCopter SITL.
 - tests/security_regressions.rs holds one regression test per finding of the 2026-12-15 security audit.
 - examples/bench_guard/ is the benchmark; tests/adversarial_corpus.rs runs its corpus under cargo test.

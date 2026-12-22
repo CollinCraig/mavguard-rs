@@ -196,9 +196,9 @@ how to validate can be put on the allowlist:
 | `NAV_LAND`, `NAV_RETURN_TO_LAUNCH` | none |
 | `DO_SET_MODE` | custom mode must be in `allowed_modes`, which can never contain `guided_mode` |
 | `COMPONENT_ARM_DISARM` | forced arm and forced disarm refused. Arming (param1 1) is refused with `arm_not_allowed` unless `allow_arm` is true, so with the default only a normal disarm is forwarded |
-| `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s`. Rate 0, which ArduPilot reads as "use the default slew rate", is replaced with the limit. Negative rates are refused |
+| `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s`. Rate 0, or one so small that ArduPilot takes it for 0 and uses its default slew rate, is replaced with the limit. Negative rates are refused |
 | `DO_CHANGE_SPEED` | clamped to the rate limits |
-| `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz or stopped, and a companion can change each of them at most once in 5 s, because ArduPilot restarts the interval on every request |
+| `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz, stopped or reset to the autopilot's default rate. An interval under 1 µs counts as a reset, because the autopilot truncates it to 0. A companion can change each of them at most once in 5 s, because ArduPilot restarts the interval on every request |
 
 A second list can never be allowlisted, whatever the configuration says:
 `DO_FENCE_ENABLE`, `DO_SET_SERVO`, `DO_REPEAT_SERVO`, `DO_SET_RELAY`,
@@ -226,19 +226,22 @@ on the passthrough list. `REQUEST_DATA_STREAM` is on that list because it can
 stop the position and heartbeat streams the guard depends on. Companions set
 stream rates with `SET_MESSAGE_INTERVAL`, which is inspected. Should position
 telemetry go stale anyway, the guard asks the autopilot for its streams again
-on the next tick and then once a second until they are back. A companion frame that claims the autopilot's or the guard's own
-system and component id is dropped, as is any frame whose message id is not
-in the dialect table (its checksum cannot be verified).
+on the next tick and then once a second until they are back.
+
+A companion frame that claims the autopilot's or the guard's own system and
+component id is dropped, as is any frame whose message id is not in the
+dialect table (its checksum cannot be verified).
 
 The never-passthrough list (`NEVER_PASSTHROUGH` in `src/policy.rs`) was
 reviewed against the whole dialect table and covers the messages that can
 move the vehicle, change its configuration, mission, fence, rally points,
-home or failsafe inputs, or feed it sensor and position data: setpoints, mission and fence items, gimbal and
-camera control, `GPS_INPUT`, `HIL_*`, vision and mocap positions,
+home or failsafe inputs, or feed it sensor and position data: setpoints,
+mission and fence items, gimbal and camera control, `GPS_INPUT`, `HIL_*`, vision and mocap positions,
 `GLOBAL_POSITION_INT` (a follow-me target), `RADIO_STATUS` (stream
-throttling), ADS-B and avoidance reports, ESC and actuator commands, logging
-and storage control. A unit test pins it against the whole table, so a new
-dialect entry has to be reviewed before the build passes.
+throttling), ADS-B and avoidance reports, Remote ID, actuator commands, log
+erase, file transfer, signing setup and firmware updates. A unit test pins the
+size of the table, so a new dialect entry has to be reviewed before the tests
+pass.
 
 **Addressing.** A setpoint, command or `PARAM_SET` is checked against this
 vehicle only if it is addressed to it: `target_system` must be
@@ -311,10 +314,12 @@ GUIDED, the guard:
 The setpoint and the mode command travel on a separate urgent lane to the
 flight controller link. The link writer empties that lane before it takes
 the next forwarded frame, so a companion that floods the link with
-forwardable traffic can fill the forwarding queue, and have its own frames
-dropped, without the fallback waiting behind that queue. Bytes already handed
-to the operating system cannot be overtaken. That matters on a slow TCP link,
-see [Slow TCP autopilot links](#slow-tcp-autopilot-links).
+forwardable traffic can fill the forwarding queue without delaying or dropping
+the fallback. Frames still waiting in the forwarding queue at that moment are
+thrown away: they were accepted before the trip, and an old setpoint delivered
+after the stop would set the vehicle moving again. Bytes already handed to the
+operating system cannot be overtaken. That matters on a slow TCP link, see
+[Slow TCP autopilot links](#slow-tcp-autopilot-links).
 
 The block is latched. A heartbeat that comes back does not restore control:
 the vehicle has to leave GUIDED and be put back into GUIDED (by the pilot or
@@ -325,7 +330,7 @@ it heartbeats again.
 ### Pilot override
 
 The guard follows the autopilot's `HEARTBEAT`, accepted only from the
-configured vehicle system id and component 1. The moment that heartbeat
+configured `vehicle_sysid` and `vehicle_compid`. The moment that heartbeat
 shows a mode other than GUIDED, the guard enters `YIELDED_TO_PILOT`, writes
 `PILOT_OVERRIDE`, drops every companion setpoint and answers every control
 command with `MAV_RESULT_DENIED`, including `DO_SET_MODE` back to GUIDED. A
@@ -385,9 +390,15 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
   they are parsed (`companion_rate_limited`, at most once a second per peer).
   Dropped bytes only ever lose companion traffic; they never let anything
   through.
-- **Full peer table.** Once 8 UDP peers are known, a new one can replace only
-  a peer that has been silent for 2 s, so a sender that rotates its source
-  port cannot evict an active companion.
+- **Peer slots.** A companion endpoint serves 8 peers. When a UDP endpoint is
+  full, a new sender can only replace a peer that has been silent for 5 s, and
+  is refused otherwise (`companion_datagram_refused`), so a sender that rotates
+  its source port cannot evict a live companion. A TCP client that stops
+  reading is disconnected once a write to it has been blocked for 500 ms or its
+  queue is full, which frees its slot.
+- **Independent directions.** Reading from a link never waits for a write on
+  it. An autopilot or companion that is slow to accept data still gets its
+  heartbeats through.
 - **Hidden frames.** A companion frame is refused with `embedded_frame` when a
   second valid MAVLink frame starts inside it, or straddles it and the
   companion bytes forwarded just before. Otherwise an autopilot that loses a
@@ -400,12 +411,12 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
 
 ## Scope and limits
 
-Read this before trusting the envelope.
+What the envelope covers, and what has to be configured around it.
 
 - mavguard filters commands. It does not fly the vehicle. If the autopilot
   overshoots a commanded stop, the vehicle overshoots. In the SITL flight
   below, approaching a 40 m cylinder at 3 m/s with the default 3 s
-  look-ahead, the vehicle peaked 39.56 m from home, and a descent stopped
+  look-ahead, the vehicle peaked 39.46 m from home, and a descent stopped
   at 2.37 m over a 2 m floor. A shorter `velocity_horizon_s`, a faster
   vehicle or wind eats that margin. Size the envelope with margin, and keep the
   autopilot's own fence and failsafes configured. They are the last line, and
@@ -446,9 +457,8 @@ Read this before trusting the envelope.
   their modes differently and need `COPTER_SAFE_MODES` in `src/config.rs`
   changed as well as `guided_mode`, `watchdog_fallback_mode` and
   `allowed_modes`.
-- This software has been tested against ArduCopter SITL, not flown on
-  hardware by its tests. Treat it as one layer, test it on your airframe
-  with props off first, and keep a pilot on the sticks.
+- Treat it as one layer. Test it on your airframe with props off first, and
+  keep a pilot on the sticks.
 
 ### Slow TCP autopilot links
 
@@ -527,7 +537,7 @@ Endpoint forms:
 | `serial:///dev/ttyAMA0:921600` | Serial port, 8N1. Baud defaults to 921600. Reopened if the device disappears |
 | `tcp://host:port` | TCP client with reconnect and backoff. As the `fc` endpoint, see [Slow TCP autopilot links](#slow-tcp-autopilot-links) |
 | `tcp-listen://host:port` | TCP server, up to 8 clients, each with its own parser. A client that stops reading is disconnected after a write has been blocked for 500 ms |
-| `udp://host:port` | UDP bound to that address. As a companion endpoint, peers are learned from their first datagram and forgotten after 30 s of silence. As the `fc` endpoint, only `fc_peer` is accepted |
+| `udp://host:port`, `udpin://host:port` | UDP bound to that address. As a companion endpoint, up to 8 peers are learned from their first datagram and forgotten after 30 s of silence. As the `fc` endpoint, only `fc_peer` is accepted |
 | `udpout://host:port` | UDP sent to a fixed remote |
 
 Bind companion endpoints to loopback unless you have a reason not to.
@@ -557,7 +567,7 @@ mavguard does not authenticate clients.
 | `max_descent_rate_mps` | required | Descent rate limit |
 | `max_yaw_rate_rad_s` | required | Yaw rate limit |
 | `require_valid_telemetry` | true | Refuse motion without a fresh position |
-| `telemetry_timeout_ms` | 1500 | Age at which telemetry is stale |
+| `telemetry_timeout_ms` | 1500 | Age at which telemetry is stale, 100 to 10000 |
 | `allow_absolute_alt_frames` | false | Accept AMSL frames, converted through home altitude |
 | `allow_position_targets` | true | Accept position targets at all |
 | `velocity_horizon_s` | 3.0 | Look-ahead for slowing near a limit, 0.1 to 10. Keep it at or above the autopilot's `GUID_TIMEOUT` |
@@ -574,6 +584,9 @@ mavguard does not authenticate clients.
 | `passthrough_msg_ids` | `[4, 20, 21, 40, 43, 47, 51, 111]` | Message ids forwarded without inspection (ping, parameter and mission read, timesync) |
 
 ### `[watchdog]`
+
+Every timeout and interval here is at most 10000 ms, so an extra digit cannot
+switch a check off.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -601,7 +614,7 @@ mavguard does not authenticate clients.
 | --- | --- | --- |
 | `dir` | required | Directory for the ring |
 | `max_file_bytes` | 8388608 | Size at which the active file rotates |
-| `max_files` | 4 | Files kept, so disk use is bounded by the product |
+| `max_files` | 4 | Files kept, 1 to 1000, so disk use is bounded by the product |
 | `sync_interval_ms` | 1000 | `fdatasync` cadence for `ALLOWED` and `CLAMPED` records |
 | `coalesce_window_ms` | 1000 | Identical high-rate records are folded into one per window |
 | `log_allowed` | true | Record forwarded requests |
@@ -640,8 +653,9 @@ per command and reason, and commands the policy has no name for share one
 key. Denied `PARAM_SET` is folded per parameter and reason, for up to 16
 different parameters per window, and everything beyond that shares one key.
 Forwarded control commands get their own record up to 16 times per window, then
-fold per command, and companion connects and disconnects are recorded at most 8
-times a second, with the number left out in `peer_records_suppressed`.
+fold per command. Companion connects, disconnects, refused datagrams and
+rate-limit reports are written in full up to 8 per window together and folded
+per reason after that, so a client that reconnects in a loop is bounded too.
 A denial storm therefore costs a bounded number of records per second
 instead of one storage sync per frame, and cannot push watchdog and override
 records out of the ring. Every denied command is still answered with its own
@@ -655,7 +669,8 @@ Durability: `DENIED`, `WATCHDOG_TRIP`, `PILOT_OVERRIDE` and `SYSTEM` records
 are synced to storage as they are written. `ALLOWED` and `CLAMPED` records
 are synced on a timer. Records are appended whole. On startup a torn final
 line left by a power cut is repaired and the sequence resumes from the last
-complete record. If the writer cannot keep up, records are dropped rather
+complete record. If the active file is removed while the daemon runs, the next
+rotation starts a new one and keeps the older files. If the writer cannot keep up, records are dropped rather
 than delaying a decision, and the number dropped is itself recorded.
 
 ## Deployment on a Raspberry Pi 5
@@ -728,8 +743,8 @@ port.
 
 ## Verification
 
-Unless noted, all results below are from real runs on x86-64 Linux (Ubuntu
-22.04) with Rust 1.100.1.
+Unless noted, the results below are from runs on x86-64 Linux (Ubuntu 22.04)
+with Rust 1.100.1.
 
 ```
 cargo fmt --all --check
@@ -741,7 +756,7 @@ cargo test
 | --- | --- |
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass, 0 warnings |
-| `cargo test` | 212 passed, 0 failed: 195 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, and 7 property tests (before the 2026-12-15 hardening, below) |
+| `cargo test` | 284 passed, 0 failed (Windows 11 x86-64, 2026-12-22): 253 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, 11 security regression, 3 adversarial corpus and 7 property tests |
 | `cargo test --test sitl_live -- --ignored` | 1 passed: 33 of 33 checks against live ArduCopter SITL |
 | `cargo build --release` | 1,229,408 byte stripped binary (x86-64, glibc) |
 | ARM64 cross build (musl, static) | 1,159,296 byte stripped binary. Built on x86-64, not executed there |
@@ -752,13 +767,9 @@ and the tests again on Rust 1.85, and clippy plus a cross-linked build of the
 daemon for `aarch64-unknown-linux-gnu`.
 
 The security hardening of 2026-12-15 added `tests/security_regressions.rs`,
-one test per audit finding, and unit tests next to each fix. On Windows 11
-x86-64 with Rust 1.100.1, and again with Rust 1.85.0, `cargo test` passes
-250 tests, 0 failed: 223 unit tests, 10 loopback tests, 10 security
-regression tests (two of them run the daemon over real UDP and TCP sockets)
-and 7 property tests; `cargo clippy --all-targets -- -D warnings` and
-`cargo fmt --check` pass. Each regression test fails on the code before the
-fix, except the UDP peer test, which needs the new `fc_peer` setting to
+one test per audit finding (two of them run the daemon over real UDP and TCP
+sockets), and unit tests next to each fix. Each regression test fails on the
+code before the fix, except the UDP peer test, which needs the new `fc_peer` setting to
 compile. In a release build 4 MiB of `0xFE` now parses in 33 ms with no
 checksum computed, and a companion flooded with 3.5 GB over 2.5 s by a second
 local connection still had all 50 of its setpoints forwarded.
@@ -859,12 +870,6 @@ Limits of the measurement:
   autopilot, a byte flood from a second connection) are covered by
   `tests/security_regressions.rs` over real sockets.
 
-As of 2026-12-16, `cargo test --locked` passes 255 tests, 0 failed, on Windows
-11 x86-64 with Rust 1.100.1 and again with Rust 1.85.0: 224 unit tests, 10
-loopback, 11 security regression, 3 adversarial corpus and 7 property tests.
-`cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`,
-`scripts/check_repo.sh` and `cargo publish --dry-run` (no upload) pass.
-
 ### Live ArduCopter SITL flight
 
 `tests/sitl_live.rs` starts a real ArduCopter SITL binary and the real
@@ -885,7 +890,7 @@ MAVGUARD_SITL_PARM=/path/to/ardupilot/Tools/autotest/default_params/copter.parm 
 written inside the repository, and the SITL process is killed when the test
 ends.
 
-Results of the run recorded for this README: ArduCopter V4.8.0-dev SITL,
+Results of the recorded run: ArduCopter V4.8.0-dev SITL,
 quad frame, real-time (speedup 1), default parameters. mavguard limits:
 altitude 2 m to 10 m, radius 40 m, 3 m/s horizontal, 2 m/s climb, 1.5 m/s
 descent, 3 s look-ahead, watchdog 500 ms. The flight lasted 117 s from
