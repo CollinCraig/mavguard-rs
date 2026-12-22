@@ -315,10 +315,11 @@ The setpoint and the mode command travel on a separate urgent lane to the
 flight controller link. The link writer empties that lane before it takes
 the next forwarded frame, so a companion that floods the link with
 forwardable traffic can fill the forwarding queue without delaying or dropping
-the fallback. Frames still waiting in the forwarding queue at that moment are
-thrown away: they were accepted before the trip, and an old setpoint delivered
-after the stop would set the vehicle moving again. Bytes already handed to the
-operating system cannot be overtaken. That matters on a slow TCP link, see
+the fallback. Frames that were put in the forwarding queue before an urgent
+frame are thrown away: an old setpoint delivered after the stop would set the
+vehicle moving again. Frames queued after it, such as the guard's own heartbeat
+and stream requests, are still sent. Bytes already handed to the operating
+system cannot be overtaken. That matters on a slow TCP link, see
 [Slow TCP autopilot links](#slow-tcp-autopilot-links).
 
 The block is latched. A heartbeat that comes back does not restore control:
@@ -396,9 +397,11 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
   its source port cannot evict a live companion. A TCP client that stops
   reading is disconnected once a write to it has been blocked for 500 ms or its
   queue is full, which frees its slot.
-- **Independent directions.** Reading from a link never waits for a write on
-  it. An autopilot or companion that is slow to accept data still gets its
-  heartbeats through.
+- **Independent directions on stream links.** On TCP and serial, reading never
+  waits for a write, so an autopilot or companion that is slow to accept data
+  still gets its heartbeats through. A UDP link takes turns between receiving
+  and sending. A datagram send does not wait for the other side to read it,
+  only for room in the local socket buffer.
 - **Hidden frames.** A companion frame is refused with `embedded_frame` when a
   second valid MAVLink frame starts inside it, or straddles it and the
   companion bytes forwarded just before. Otherwise an autopilot that loses a
@@ -756,7 +759,7 @@ cargo test
 | --- | --- |
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass, 0 warnings |
-| `cargo test` | 284 passed, 0 failed (Windows 11 x86-64, 2026-12-22): 253 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, 11 security regression, 3 adversarial corpus and 7 property tests |
+| `cargo test` | 285 passed, 0 failed (Windows 11 x86-64, 2026-12-22): 254 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, 11 security regression, 3 adversarial corpus and 7 property tests |
 | `cargo test --test sitl_live -- --ignored` | 1 passed: 33 of 33 checks against live ArduCopter SITL |
 | `cargo build --release` | 1,229,408 byte stripped binary (x86-64, glibc) |
 | ARM64 cross build (musl, static) | 1,159,296 byte stripped binary. Built on x86-64, not executed there |

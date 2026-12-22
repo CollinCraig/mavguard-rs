@@ -106,13 +106,14 @@ returns, because a mode switch in a lost heartbeat would otherwise go unseen.
   telemetry and a timestamp and return a verdict. No clock, no I/O, so a
   race between a pilot switch and a companion command is an ordinary
   repeatable test.
-- **Unknown means no.** Missing telemetry, NaN, an unsupported frame or an
-  unlisted message is a refusal, never a pass.
+- **Unknown means no.** Missing telemetry, NaN in a field the request
+  uses, an unsupported frame or an unlisted message is a refusal, never a
+  pass. A field that a setpoint's type mask turns off is not checked.
 - **Checked the way the autopilot reads it.** ArduCopter takes a yaw rate of
   1e-8 for "use the default rate" and truncates a 0.5 µs stream interval to
   0. The guard judges those values as the autopilot will act on them.
 - **The stop goes first.** Watchdog frames have their own lane to the flight
-  controller, and companion frames still waiting behind them are thrown away.
+  controller, and companion frames queued before them are thrown away.
 - **Every resource has a bound.** Parse bytes per peer, peers per endpoint,
   queues, audit records per second and audit disk use, so a runaway client
   costs itself and not the companion that is flying.
