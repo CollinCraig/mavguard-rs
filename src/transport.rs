@@ -243,43 +243,121 @@ pub type EventTx = mpsc::Sender<(LinkId, LinkEvent)>;
 /// Capacity of the urgent outbound lane of every link.
 pub const URGENT_QUEUE: usize = 64;
 
+/// An outbound item and its place in the order the daemon queued things in.
+#[derive(Debug)]
+struct Queued {
+    order: u64,
+    item: Outbound,
+}
+
+/// Sending side of one outbound lane of a link.
+///
+/// Both lanes of a link number their items from one shared counter, so the
+/// writer can tell which normal frames are older than an urgent one.
+#[derive(Debug, Clone)]
+pub struct LaneSender {
+    tx: mpsc::Sender<Queued>,
+    order: Arc<AtomicU64>,
+}
+
+impl LaneSender {
+    /// Queue `item`, or fail at once when the lane is full or the link is
+    /// gone.
+    pub fn try_send(&self, item: Outbound) -> Result<(), mpsc::error::TrySendError<()>> {
+        self.tx.try_reserve()?.send(self.stamp(item));
+        Ok(())
+    }
+
+    /// Queue `item`, waiting for room. Fails when the link is gone.
+    pub async fn send(&self, item: Outbound) -> Result<(), mpsc::error::SendError<()>> {
+        // The number is taken once there is room, so it reflects when the
+        // item was queued and not when the wait began.
+        self.tx.reserve().await?.send(self.stamp(item));
+        Ok(())
+    }
+
+    fn stamp(&self, item: Outbound) -> Queued {
+        Queued {
+            order: self.order.fetch_add(1, Ordering::Relaxed),
+            item,
+        }
+    }
+}
+
 /// Receiving side of a link's two outbound lanes.
 ///
 /// The urgent lane is always emptied before the normal lane is looked at, so
 /// frames queued there overtake everything already waiting in the normal
 /// lane and are never dropped because the normal lane is full.
 ///
-/// Taking an urgent frame also throws the waiting normal lane away. Those
-/// frames were forwarded before the safety action was decided: delivered
+/// Taking an urgent frame also throws away every normal frame queued before
+/// it. Those were forwarded before the safety action was decided: delivered
 /// after the watchdog's zero-velocity setpoint, an old companion setpoint
-/// would set the vehicle moving again.
+/// would set the vehicle moving again. Normal frames queued after the urgent
+/// one, such as the guard's heartbeat from the same tick, are kept.
 #[derive(Debug)]
 struct OutQueue {
-    urgent: mpsc::Receiver<Outbound>,
-    normal: mpsc::Receiver<Outbound>,
+    urgent: mpsc::Receiver<Queued>,
+    normal: mpsc::Receiver<Queued>,
+    /// First normal frame newer than the last urgent one, taken off the lane
+    /// while the older ones were thrown away. Goes out before `normal`.
+    held: Option<Queued>,
 }
 
 impl OutQueue {
+    /// The two lanes of a link: normal sender, urgent sender, receiver.
+    fn new(normal: usize, urgent: usize) -> (LaneSender, LaneSender, OutQueue) {
+        let (normal_tx, normal) = mpsc::channel(normal);
+        let (urgent_tx, urgent) = mpsc::channel(urgent);
+        let order = Arc::new(AtomicU64::new(0));
+        let lane = |tx| LaneSender {
+            tx,
+            order: order.clone(),
+        };
+        let queue = OutQueue {
+            urgent,
+            normal,
+            held: None,
+        };
+        (lane(normal_tx), lane(urgent_tx), queue)
+    }
+
     /// Next outbound item, urgent lane first. `None` once the daemon has
     /// dropped the link handle and both lanes are empty.
     async fn recv(&mut self) -> Option<Outbound> {
+        if let Ok(m) = self.urgent.try_recv() {
+            return Some(self.overtake(m));
+        }
+        if let Some(m) = self.held.take() {
+            return Some(m.item);
+        }
         tokio::select! {
             biased;
-            Some(m) = self.urgent.recv() => {
-                while self.normal.try_recv().is_ok() {}
-                Some(m)
-            }
+            Some(m) = self.urgent.recv() => Some(self.overtake(m)),
             m = self.normal.recv() => match m {
-                Some(m) => Some(m),
+                Some(m) => Some(m.item),
                 // Both senders live in the same handle. Deliver whatever is
                 // still waiting in the urgent lane before reporting the end.
-                None => self.urgent.recv().await,
+                None => self.urgent.recv().await.map(|m| m.item),
             },
         }
     }
 
+    /// Throw away the normal frames queued before `urgent` and return its
+    /// item.
+    fn overtake(&mut self, urgent: Queued) -> Outbound {
+        while self.held.as_ref().is_none_or(|m| m.order < urgent.order) {
+            self.held = self.normal.try_recv().ok();
+            if self.held.is_none() {
+                break;
+            }
+        }
+        urgent.item
+    }
+
     /// Throw away everything queued in both lanes.
     fn discard(&mut self) {
+        self.held = None;
         while self.urgent.try_recv().is_ok() {}
         while self.normal.try_recv().is_ok() {}
     }
@@ -289,10 +367,10 @@ impl OutQueue {
 #[derive(Debug)]
 pub struct LinkHandle {
     /// Queue of outbound data.
-    pub out: mpsc::Sender<Outbound>,
+    pub out: LaneSender,
     /// Small separate queue that the link's writer drains before `out`.
     /// Reserved for frames the guard itself originates as a safety action.
-    pub urgent: mpsc::Sender<Outbound>,
+    pub urgent: LaneSender,
     /// Local socket address for endpoints that bind one.
     pub local_addr: Option<SocketAddr>,
     /// Endpoint this link was opened from.
@@ -375,9 +453,7 @@ async fn spawn(
     events: EventTx,
     out_queue: usize,
 ) -> io::Result<LinkHandle> {
-    let (out_tx, normal) = mpsc::channel::<Outbound>(out_queue.max(1));
-    let (urgent_tx, urgent) = mpsc::channel::<Outbound>(URGENT_QUEUE);
-    let out_rx = OutQueue { urgent, normal };
+    let (out_tx, urgent_tx, out_rx) = OutQueue::new(out_queue.max(1), URGENT_QUEUE);
     let mut local_addr = None;
     match endpoint {
         Endpoint::Serial { path, baud } => {
@@ -844,9 +920,7 @@ mod tests {
 
     #[tokio::test]
     async fn urgent_lane_replaces_a_full_normal_lane() {
-        let (normal_tx, normal) = mpsc::channel::<Outbound>(8);
-        let (urgent_tx, urgent) = mpsc::channel::<Outbound>(URGENT_QUEUE);
-        let mut queue = OutQueue { urgent, normal };
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(8, URGENT_QUEUE);
         // Forwarded traffic has filled the normal lane completely.
         for i in 0..8u8 {
             normal_tx.try_send(outbound(&[b'n', i])).unwrap();
@@ -889,22 +963,54 @@ mod tests {
         assert_eq!(end, None);
     }
 
+    /// A watchdog retry queues its stop first and the guard's stream requests
+    /// and heartbeat right after it, all before the writer runs. The stop used
+    /// to take those newer frames down together with the old setpoints.
+    #[tokio::test]
+    async fn urgent_frame_drops_only_what_was_queued_before_it() {
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(3, URGENT_QUEUE);
+        normal_tx.try_send(outbound(b"old1")).unwrap();
+        normal_tx.try_send(outbound(b"old2")).unwrap();
+        urgent_tx.try_send(outbound(b"stop")).unwrap();
+        normal_tx.try_send(outbound(b"hb")).unwrap();
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"stop");
+        // The old frames no longer take up room in the lane.
+        for frame in [b"n1", b"n2", b"n3"] {
+            normal_tx.try_send(outbound(frame)).unwrap();
+        }
+        for frame in [b"hb", b"n1", b"n2", b"n3"] {
+            assert_eq!(&*queue.recv().await.unwrap().bytes, frame);
+        }
+
+        // Several urgent frames in a row: only what follows the last one is
+        // left, also when an earlier one had already set a frame aside.
+        urgent_tx.try_send(outbound(b"stop")).unwrap();
+        normal_tx.try_send(outbound(b"mid")).unwrap();
+        urgent_tx.try_send(outbound(b"mode")).unwrap();
+        normal_tx.try_send(outbound(b"hb")).unwrap();
+        drop((normal_tx, urgent_tx));
+        for frame in [&b"stop"[..], b"mode", b"hb"] {
+            assert_eq!(&*queue.recv().await.unwrap().bytes, frame);
+        }
+        assert!(queue.recv().await.is_none());
+    }
+
     #[tokio::test]
     async fn out_queue_delivers_pending_urgent_frames_before_closing() {
-        let (normal_tx, normal) = mpsc::channel::<Outbound>(4);
-        let (urgent_tx, urgent) = mpsc::channel::<Outbound>(4);
-        let mut queue = OutQueue { urgent, normal };
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(4, 4);
         normal_tx.try_send(outbound(b"n")).unwrap();
         urgent_tx.try_send(outbound(b"u")).unwrap();
         drop((normal_tx, urgent_tx));
         assert_eq!(&*queue.recv().await.unwrap().bytes, b"u");
         assert!(queue.recv().await.is_none());
 
-        let (normal_tx, normal) = mpsc::channel::<Outbound>(4);
-        let (urgent_tx, urgent) = mpsc::channel::<Outbound>(4);
-        let mut queue = OutQueue { urgent, normal };
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(4, 4);
         normal_tx.try_send(outbound(b"n")).unwrap();
         urgent_tx.try_send(outbound(b"u")).unwrap();
+        urgent_tx.try_send(outbound(b"u")).unwrap();
+        normal_tx.try_send(outbound(b"n")).unwrap();
+        // The first receive sets the newer normal frame aside.
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"u");
         queue.discard();
         drop((normal_tx, urgent_tx));
         assert!(queue.recv().await.is_none());
@@ -1132,9 +1238,7 @@ mod tests {
     /// still have to reach the guard.
     #[tokio::test]
     async fn a_blocked_write_does_not_stop_the_reader() {
-        let (normal_tx, normal) = mpsc::channel::<Outbound>(8);
-        let (_urgent_tx, urgent) = mpsc::channel::<Outbound>(URGENT_QUEUE);
-        let mut queue = OutQueue { urgent, normal };
+        let (normal_tx, _urgent_tx, mut queue) = OutQueue::new(8, URGENT_QUEUE);
         let (near, mut far) = tokio::io::duplex(8);
         let (etx, mut erx) = mpsc::channel(16);
         tokio::spawn(async move { pump_stream(near, 1, FC_TEST_LINK, &etx, &mut queue).await });
