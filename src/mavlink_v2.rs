@@ -107,7 +107,9 @@ pub struct Frame {
 impl Frame {
     /// Payload zero-extended to the maximum payload size. MAVLink 2 senders
     /// strip trailing zero bytes, so a decoder must treat missing bytes as
-    /// zero. Decoding from this buffer makes every field offset valid.
+    /// zero. Decoding from this buffer makes every field offset valid. A
+    /// verified MAVLink 1 frame always carries every base field: the parser
+    /// rejects any other length.
     pub fn payload_padded(&self) -> [u8; MAX_PAYLOAD_LEN] {
         let mut buf = [0u8; MAX_PAYLOAD_LEN];
         let n = self.payload.len().min(MAX_PAYLOAD_LEN);
@@ -233,7 +235,7 @@ pub struct ParserStats {
     /// Candidate frames rejected because the checksum did not match.
     pub crc_errors: u64,
     /// MAVLink 1 candidates rejected at the header because the declared
-    /// payload is longer than the message can be.
+    /// payload length is not the length of the message.
     pub length_errors: u64,
     /// Bytes discarded while hunting for a start-of-frame marker.
     pub junk_bytes: u64,
@@ -382,12 +384,14 @@ impl Parser {
         let len = avail[1] as usize;
         let msgid = avail[5] as u32;
         let info = msg_info(msgid);
-        // MAVLink 1 carries no extension fields, so a known message can never
-        // be longer than its table length. Rejecting at the header, before
-        // waiting for the payload or computing a checksum, keeps a stream of
-        // 0xFE bytes (each one a candidate announcing a 254 byte DEBUG
-        // message) from costing a 260 byte CRC per input byte.
-        if info.is_some_and(|i| len > i.max_len as usize) {
+        // MAVLink 1 has neither extension fields nor zero truncation, so a
+        // known message has exactly one valid length. A shorter payload must
+        // not be zero-extended the way a MAVLink 2 one is: a HEARTBEAT cut
+        // before `base_mode` would read as disarmed. Rejecting at the header,
+        // before waiting for the payload or computing a checksum, also keeps
+        // a stream of 0xFE bytes (each one a candidate announcing a 254 byte
+        // DEBUG message) from costing a 260 byte CRC per input byte.
+        if info.is_some_and(|i| len != i.v1_len as usize) {
             return Candidate::BadLength;
         }
         let body_end = HEADER_LEN_V1 + len;
@@ -769,6 +773,62 @@ mod tests {
         let f = p.next_frame().expect("frame after flood");
         assert_eq!(f.raw, hb);
         assert_eq!(f.version, Version::V1);
+    }
+
+    /// MAVLink 1 does not truncate trailing zeros, so a short payload with a
+    /// valid checksum is malformed. Zero-extending it turned an armed vehicle's
+    /// 6 byte HEARTBEAT into a disarmed one.
+    #[test]
+    fn mavlink1_payload_must_have_the_exact_base_length() {
+        let v1 = Header {
+            version: Version::V1,
+            seq: 0,
+            sysid: 1,
+            compid: 1,
+            compat_flags: 0,
+        };
+        let parse = |msgid: u32, payload: &[u8]| {
+            let mut p = Parser::new();
+            // encode() sends a MAVLink 1 payload as given, checksum included.
+            p.push(&encode(v1, msgid, payload).unwrap());
+            (p.next_frame(), p.stats())
+        };
+        let heartbeat = [4, 0, 0, 0, 2, 3, 0xD1, 4, 3];
+        for len in 0..heartbeat.len() {
+            let (frame, stats) = parse(0, &heartbeat[..len]);
+            assert_eq!(frame, None, "{len} byte heartbeat accepted");
+            assert_eq!(stats.frames, 0);
+            assert!(stats.length_errors >= 1);
+        }
+        assert_eq!(parse(0, &heartbeat).0.unwrap().payload, heartbeat);
+
+        // COMMAND_ACK is 3 bytes in MAVLink 1 and 10 with its extensions,
+        // which MAVLink 1 does not carry.
+        assert!(parse(77, &[0; 3]).0.is_some());
+        assert!(parse(77, &[0; 10]).0.is_none());
+
+        // The same short heartbeat is legal in MAVLink 2.
+        let mut p = Parser::new();
+        p.push(&encode(Header::v2(0, 1, 1), 0, &[4, 0, 0, 0, 2, 3, 0, 0, 0]).unwrap());
+        assert_eq!(p.next_frame().unwrap().payload.len(), 6);
+    }
+
+    #[test]
+    fn mavlink1_lengths_cover_every_id_mavlink1_can_send() {
+        for m in &MSG_TABLE {
+            assert_eq!(m.v1_len > 0, m.id <= 255, "{}", m.name);
+            assert!(m.v1_len <= m.max_len, "{}", m.name);
+        }
+        for (id, len) in [
+            (0u32, 9u8),
+            (1, 31),
+            (33, 28),
+            (77, 3),
+            (242, 52),
+            (253, 51),
+        ] {
+            assert_eq!(msg_info(id).unwrap().v1_len, len, "msg {id}");
+        }
     }
 
     #[test]

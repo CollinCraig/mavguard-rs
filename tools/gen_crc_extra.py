@@ -4,14 +4,24 @@
 Usage: python3 tools/gen_crc_extra.py > src/crc_extra.rs
 
 The table holds one entry per message: (msgid, crc_extra, max payload length
-including MAVLink 2 extension fields, name). Entries are sorted by msgid so the
-codec can binary-search them.
+including MAVLink 2 extension fields, MAVLink 1 payload length without them,
+name). Entries are sorted by msgid so the codec can binary-search them.
+
+The MAVLink 1 length comes from the v10 build of the same dialect, which leaves
+extension fields out. CRC_EXTRA covers exactly the fields that remain, so equal
+CRC_EXTRA values mean both builds describe the same base message.
 """
+from pymavlink.dialects.v10 import ardupilotmega as dialect_v1
 from pymavlink.dialects.v20 import ardupilotmega as dialect
 
 rows = []
 for msgid, cls in sorted(dialect.mavlink_map.items()):
-    rows.append((msgid, cls.crc_extra, cls.unpacker.size, cls.msgname))
+    v1_len = 0
+    if msgid <= 255:
+        base = dialect_v1.mavlink_map[msgid]
+        assert base.crc_extra == cls.crc_extra, cls.msgname
+        v1_len = base.unpacker.size
+    rows.append((msgid, cls.crc_extra, cls.unpacker.size, v1_len, cls.msgname))
 
 print("//! Per-message CRC_EXTRA and payload length table.")
 print("//!")
@@ -27,17 +37,21 @@ print("    /// CRC_EXTRA seed byte derived from the message definition.")
 print("    pub crc_extra: u8,")
 print("    /// Payload length in bytes including MAVLink 2 extension fields.")
 print("    pub max_len: u8,")
+print("    /// Payload length in bytes of a MAVLink 1 frame, which carries no")
+print("    /// extension fields. 0 for ids above 255, which MAVLink 1 cannot send.")
+print("    pub v1_len: u8,")
 print("    /// Message name as it appears in the XML definition.")
 print("    pub name: &'static str,")
 print("}")
 print()
 print("/// Message table sorted by ascending id.")
 print("pub static MSG_TABLE: [MsgInfo; %d] = [" % len(rows))
-for msgid, crc, size, name in rows:
+for msgid, crc, size, v1_len, name in rows:
     print("    MsgInfo {")
     print("        id: %d," % msgid)
     print("        crc_extra: %d," % crc)
     print("        max_len: %d," % size)
+    print("        v1_len: %d," % v1_len)
     print('        name: "%s",' % name)
     print("    },")
 print("];")
