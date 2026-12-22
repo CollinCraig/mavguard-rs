@@ -196,6 +196,24 @@ fn rr1_pilot_takeover_cancels_a_queued_fallback() {
     r.tick(510);
     r.vehicle(GUIDED, true, 520);
     assert_eq!(r.modes(), [LOITER]);
+
+    // A disarmed GUIDED vehicle can still accept a companion mode command;
+    // leaving GUIDED must cancel that queued command too.
+    let cfg = load("1.0", "").unwrap();
+    let mut r = Rig {
+        guard: Guard::new(cfg.guard, Box::new(MemorySink::new()), 0),
+        sink: MemorySink::new(),
+        out: Vec::new(),
+    };
+    r.vehicle(GUIDED, false, 0);
+    r.fc(id::GLOBAL_POSITION_INT, &position(0, 0.0), 0);
+    r.alive(0);
+    r.out.clear();
+    let set_loiter = command_long(176, [1.0, LOITER, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    r.companion(id::COMMAND_LONG, &set_loiter, 50);
+    assert_eq!(r.modes(), [LOITER]);
+    r.vehicle(ALT_HOLD, false, 60);
+    assert_eq!(r.control(), 0);
 }
 
 /// RR-2: with retries faster than the autopilot's heartbeat, each retry made
@@ -317,8 +335,8 @@ fn rr5_heartbeat_without_the_custom_mode_flag_grants_no_control() {
     assert_eq!(r.control(), 1);
 }
 
-/// RR-6: a yaw rate limit that turns into 0 or infinity as a 32-bit float was
-/// accepted, and CONDITION_YAW was "clamped" to that.
+/// RR-6: a yaw rate or altitude limit that underflows, becomes subnormal or
+/// overflows as a 32-bit float must be refused at load.
 #[test]
 fn rr6_limits_that_cannot_be_sent_are_refused_at_load() {
     for limit in ["1e-50", "1e-9", "1e38", "1e40"] {
@@ -328,6 +346,41 @@ fn rr6_limits_that_cannot_be_sent_are_refused_at_load() {
         }
     }
     assert!(load("0.01", "").is_ok());
+
+    let load_alt = |min_alt: &str, max_alt: &str| {
+        Config::from_toml(&format!(
+            r#"
+[link]
+fc = "tcp://127.0.0.1:5760"
+companion = ["tcp-listen://127.0.0.1:0"]
+
+[limits]
+min_alt_m = {min_alt}
+max_alt_m = {max_alt}
+max_radius_m = 100.0
+max_horiz_speed_mps = 5.0
+max_climb_rate_mps = 2.0
+max_descent_rate_mps = 1.5
+max_yaw_rate_rad_s = 1.0
+
+[audit]
+dir = "unused"
+"#
+        ))
+        .map_err(|e| e.to_string())
+    };
+    for (min_alt, max_alt, field) in [
+        ("1e-50", "30.0", "min_alt_m"),
+        ("1e-40", "30.0", "min_alt_m"),
+        ("0.0", "1e-40", "max_alt_m"),
+        ("0.0", "1e40", "max_alt_m"),
+    ] {
+        match load_alt(min_alt, max_alt) {
+            Err(e) => assert!(e.contains(field), "{min_alt}..{max_alt}: {e}"),
+            Ok(_) => panic!("altitude {min_alt}..{max_alt} was accepted"),
+        }
+    }
+    assert!(load_alt("0.0", "30.0").is_ok());
 }
 
 /// RR-7: the companion could ask for a 500 ms heartbeat interval although the

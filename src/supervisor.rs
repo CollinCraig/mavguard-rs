@@ -399,8 +399,9 @@ impl Supervisor {
         let guided = now.mode == self.cfg.guided_mode;
 
         // First, so that nothing decided below is cancelled with the rest.
-        if prev.is_some_and(|p| p.mode == self.cfg.guided_mode && p.armed) && !(guided && now.armed)
-        {
+        let left_guided = prev.is_some_and(|p| p.mode == self.cfg.guided_mode) && !guided;
+        let disarmed = prev.is_some_and(|p| p.armed) && !now.armed;
+        if left_guided || disarmed {
             actions.push(Action::CancelPending);
         }
 

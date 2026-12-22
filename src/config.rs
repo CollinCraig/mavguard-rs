@@ -423,9 +423,21 @@ impl Config {
             ));
         }
         let (min_wire, max_wire) = (l.min_alt_m as f32, l.max_alt_m as f32);
-        if !(max_wire.is_finite() && max_wire > min_wire) {
+        if l.min_alt_m > 0.0 && !min_wire.is_normal() {
             return err(format!(
-                "[limits] max_alt_m ({:e}) must fit a 32-bit float and stay greater than min_alt_m ({:e}) as one",
+                "[limits] min_alt_m ({:e}) must be 0 or a normal 32-bit float",
+                l.min_alt_m
+            ));
+        }
+        if !max_wire.is_normal() {
+            return err(format!(
+                "[limits] max_alt_m ({:e}) must be a normal 32-bit float",
+                l.max_alt_m
+            ));
+        }
+        if max_wire <= min_wire {
+            return err(format!(
+                "[limits] max_alt_m ({:e}) must stay greater than min_alt_m ({:e}) as a 32-bit float",
                 l.max_alt_m, l.min_alt_m
             ));
         }
