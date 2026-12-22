@@ -652,15 +652,18 @@ async fn mg8_byte_flood_from_one_peer_does_not_lock_out_the_companion() {
     }
     let window = Duration::from_millis(2500);
     let first = next_setpoint.load(Ordering::Relaxed);
+    let flooded_before = flooded.load(Ordering::Relaxed);
     let mut frames = fc.collect_for(window).await;
     let offered = first..next_setpoint.load(Ordering::Relaxed);
+    // Only what was sent while the setpoints were counted. Bytes from before
+    // or after would vouch for a flood that had stalled in between.
+    let sent = flooded.load(Ordering::Relaxed) - flooded_before;
     // The flood goes on while the last ones offered in the window arrive.
     frames.extend(fc.collect_for(Duration::from_millis(500)).await);
     flooding.store(false, Ordering::Relaxed);
     let _ = stop_tx.send(());
     let _ = join.await;
 
-    let sent = flooded.load(Ordering::Relaxed);
     let arrived: BTreeSet<u64> = frames
         .iter()
         .filter(|(_, f)| {

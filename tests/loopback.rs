@@ -13,14 +13,17 @@ use mavguard::mavlink_v2::{encode, frame_checksum, Frame, Header, Version};
 use mavguard::messages::{id, mav_result, CommandLong, StatusText};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
-const WATCHDOG_MS: u64 = 300;
+/// Long enough that other programs on a busy machine do not hold up the
+/// heartbeats for this long. A watchdog trip is latched, so one such stall
+/// would leave a test waiting for `ACTIVE` forever.
+const WATCHDOG_MS: u64 = 1000;
 const GUARD: (u8, u8) = (1, 194);
 const COMPANION: (u8, u8) = (255, 190);
 const STATE_ACTIVE: u32 = 1;
@@ -52,6 +55,7 @@ allow_arm = true
 companion_heartbeat_timeout_ms = {WATCHDOG_MS}
 retry_interval_ms = 400
 vehicle_heartbeat_timeout_ms = 1000
+vehicle_state_timeout_ms = 1000
 
 [audit]
 dir = "{audit_dir}"
@@ -69,6 +73,8 @@ struct Harness {
     sink: MemorySink,
     mode: Arc<AtomicU32>,
     armed: Arc<AtomicBool>,
+    /// When a companion heartbeat was last sent.
+    last_alive: Arc<Mutex<Instant>>,
     shutdown: Option<oneshot::Sender<()>>,
     join: Option<JoinHandle<Stats>>,
 }
@@ -149,6 +155,7 @@ impl Harness {
             sink,
             mode,
             armed,
+            last_alive: Arc::new(Mutex::new(Instant::now())),
             shutdown: Some(tx),
             join: Some(join),
         }
@@ -165,11 +172,13 @@ impl Harness {
         .await;
         let alive = Arc::new(AtomicBool::new(true));
         let (sender, flag) = (link.sender(), alive.clone());
+        let last_alive = self.last_alive.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(50));
             loop {
                 tick.tick().await;
                 if flag.load(Ordering::Relaxed) {
+                    *last_alive.lock().unwrap() = Instant::now();
                     sender.send(id::HEARTBEAT, &companion_heartbeat());
                 }
             }
@@ -195,14 +204,20 @@ impl Harness {
 
 /// Wait for the guard's own heartbeat to report the given supervisor state.
 async fn wait_state(link: &mut Link, code: u32) {
+    let mut seen = Vec::new();
     let got = link
         .wait_for(Duration::from_secs(4), |f| {
-            f.msgid == id::HEARTBEAT
-                && (f.sysid, f.compid) == GUARD
-                && mavguard::messages::Heartbeat::decode(&f.payload_padded()).custom_mode == code
+            f.msgid == id::HEARTBEAT && (f.sysid, f.compid) == GUARD && {
+                let hb = mavguard::messages::Heartbeat::decode(&f.payload_padded());
+                seen.push(hb.custom_mode);
+                hb.custom_mode == code
+            }
         })
         .await;
-    assert!(got.is_some(), "guard never reported state {code}");
+    assert!(
+        got.is_some(),
+        "guard never reported state {code}, only {seen:?}"
+    );
 }
 
 fn from_guard(f: &Frame) -> bool {
@@ -460,6 +475,37 @@ async fn unsafe_setpoints_and_takeoff_are_clamped_end_to_end() {
     h.stop().await;
 }
 
+/// How long this test got no CPU time. The daemon runs on the test's own
+/// thread, so a delay caused by other programs on the machine hits both. An
+/// upper bound on a reaction time stays tight on an idle machine and grows
+/// only by delays that were not the guard's doing.
+struct Starvation(Arc<AtomicU64>);
+
+impl Starvation {
+    fn watch() -> Self {
+        const STEP: Duration = Duration::from_millis(10);
+        // Timers on Windows are up to about 16 ms late on an idle machine.
+        const NORMAL: Duration = Duration::from_millis(30);
+        let total = Arc::new(AtomicU64::new(0));
+        let sum = total.clone();
+        tokio::spawn(async move {
+            while Arc::strong_count(&sum) > 1 {
+                let start = Instant::now();
+                tokio::time::sleep(STEP).await;
+                let late = start.elapsed().saturating_sub(STEP);
+                if late > NORMAL {
+                    sum.fetch_add(late.as_millis() as u64, Ordering::Relaxed);
+                }
+            }
+        });
+        Starvation(total)
+    }
+
+    fn total(&self) -> Duration {
+        Duration::from_millis(self.0.load(Ordering::Relaxed))
+    }
+}
+
 #[tokio::test]
 async fn watchdog_trip_stops_vehicle_and_blocks_companion_until_guided_returns() {
     let mut h = Harness::start(Options::default()).await;
@@ -477,6 +523,7 @@ async fn watchdog_trip_stops_vehicle_and_blocks_companion_until_guided_returns()
     // Companion stalls.
     alive.store(false, Ordering::Relaxed);
     let stalled_at = Instant::now();
+    let starved = Starvation::watch();
 
     let (zero_at, f) =
         h.fc.wait_for(Duration::from_secs(3), |f| {
@@ -501,14 +548,28 @@ async fn watchdog_trip_stops_vehicle_and_blocks_companion_until_guided_returns()
     let cmd = as_command(&f).unwrap();
     assert_eq!((cmd.params[0], cmd.params[1]), (1.0, 5.0));
 
-    // The last heartbeat left up to 50 ms before the stall flag was set.
-    let latency = zero_at.duration_since(stalled_at);
+    // Not before the timeout, counted from the last heartbeat, and not long
+    // after it.
+    let silence = zero_at.duration_since(*h.last_alive.lock().unwrap());
     assert!(
-        latency >= Duration::from_millis(WATCHDOG_MS - 60)
-            && latency <= Duration::from_millis(WATCHDOG_MS + 150),
-        "watchdog latency {latency:?}"
+        silence >= Duration::from_millis(WATCHDOG_MS),
+        "tripped after only {silence:?} of silence"
+    );
+    let latency = zero_at.duration_since(stalled_at);
+    let limit = Duration::from_millis(WATCHDOG_MS + 150) + starved.total();
+    assert!(
+        latency <= limit,
+        "watchdog latency {latency:?}, limit {limit:?}"
     );
     assert!(mode_at >= zero_at);
+    // What the guard itself measured, without the way to the autopilot.
+    let stale = h.events(Kind::WatchdogTrip)[0].detail["stale_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        stale > WATCHDOG_MS && Duration::from_millis(stale) <= limit,
+        "tripped {stale} ms after the last heartbeat, limit {limit:?}"
+    );
 
     // The simulated autopilot has not changed mode yet: the guard retries.
     let retry =
@@ -521,6 +582,21 @@ async fn watchdog_trip_stops_vehicle_and_blocks_companion_until_guided_returns()
     // Autopilot enters LOITER. Companion comes back, but stays blocked.
     h.mode.store(5, Ordering::Relaxed);
     alive.store(true, Ordering::Relaxed);
+    // The state is TRIPPED before and after, so it does not show whether the
+    // guard has seen LOITER yet. If it had not when the pilot selects GUIDED
+    // below, it would rightly stay tripped.
+    let confirmed = async {
+        while !h
+            .events(Kind::System)
+            .iter()
+            .any(|e| e.reason == "watchdog_fallback_confirmed")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), confirmed)
+        .await
+        .expect("the guard sees LOITER");
     wait_state(&mut c, STATE_TRIPPED).await;
     h.fc.drain();
     c.drain();
@@ -583,6 +659,7 @@ async fn pilot_override_yields_until_vehicle_returns_to_guided() {
     // Pilot flips the mode switch to ALT_HOLD.
     h.mode.store(2, Ordering::Relaxed);
     let switched_at = Instant::now();
+    let starved = Starvation::watch();
     let (at, f) = c
         .wait_for(Duration::from_secs(2), |f| {
             as_statustext(f).is_some_and(|s| s.text.contains("yielded"))
@@ -594,7 +671,7 @@ async fn pilot_override_yields_until_vehicle_returns_to_guided() {
         "mavguard: yielded to pilot (ALT_HOLD)"
     );
     assert!(
-        at.duration_since(switched_at) < Duration::from_millis(200),
+        at.duration_since(switched_at) < Duration::from_millis(200) + starved.total(),
         "yield must follow the next heartbeat"
     );
     wait_state(&mut c, STATE_YIELDED).await;

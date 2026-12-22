@@ -909,6 +909,25 @@ fn setpoint_over_limit(bytes: &[u8], lim: &Limits) -> Option<String> {
         return Some(format!("forwarded message {} is not a setpoint", f.msgid));
     }
     let sp = SetPositionTargetLocalNed::decode(&f.payload_padded());
+    // Every comparison with NaN is false, so without this a NaN would pass
+    // all the checks below. The first value is the field's "ignore" bit.
+    for (ignore, name, v) in [
+        (0x0001, "x", sp.x),
+        (0x0002, "y", sp.y),
+        (0x0004, "z", sp.z),
+        (0x0008, "vx", sp.vx),
+        (0x0010, "vy", sp.vy),
+        (0x0020, "vz", sp.vz),
+        (0x0040, "afx", sp.afx),
+        (0x0080, "afy", sp.afy),
+        (0x0100, "afz", sp.afz),
+        (0x0400, "yaw", sp.yaw),
+        (0x0800, "yaw_rate", sp.yaw_rate),
+    ] {
+        if sp.type_mask & ignore == 0 && !v.is_finite() {
+            return Some(format!("{name} is {v}"));
+        }
+    }
     let h = (sp.vx as f64).hypot(sp.vy as f64);
     if h > lim.max_horiz_speed_mps + TOLERANCE {
         return Some(format!("horizontal speed {h:.3} m/s"));
@@ -933,6 +952,12 @@ fn yaw_over_limit(bytes: &[u8], lim: &Limits) -> Option<String> {
     }
     let c = CommandLong::decode(&f.payload_padded());
     let max = lim.max_yaw_rate_rad_s.to_degrees();
+    if !(c.params[0].is_finite() && c.params[1].is_finite()) {
+        return Some(format!(
+            "CONDITION_YAW angle {} rate {}",
+            c.params[0], c.params[1]
+        ));
+    }
     let rate = c.params[1] as f64;
     if c.command != 115 || rate <= 0.0 || rate > max + TOLERANCE {
         return Some(format!("CONDITION_YAW rate {rate:.3} deg/s"));
@@ -1332,5 +1357,54 @@ pub fn run_against(mut guard_cfg: Config, per_class: u64, seed: u64) -> Report {
         state_after_attacks,
         problems,
         problem_count,
+    }
+}
+
+// Runs as part of `tests/adversarial_corpus.rs`, which includes this file.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// NaN compares false with everything. A judge made of comparisons alone
+    /// would call a NaN setpoint harmless.
+    #[test]
+    fn judge_reports_non_finite_output() {
+        let lim = shipped_config().guard.policy.limits;
+        let mut sim = Sim::active(&shipped_config(), Box::new(Tally::default()));
+        let bytes = |sim: &mut Sim, sp: &SetPositionTargetLocalNed| {
+            sim.encode_as(COMPANION, id::SET_POSITION_TARGET_LOCAL_NED, &sp.encode())
+        };
+        let sent = sim.encode_as(
+            COMPANION,
+            id::SET_POSITION_TARGET_LOCAL_NED,
+            &velocity_setpoint([1.0, 0.0, 0.0], None, frame::LOCAL_NED, (1, 1), 0),
+        );
+        let ok = SetPositionTargetLocalNed::decode(&parse(&sent).payload_padded());
+        assert_eq!(setpoint_over_limit(&sent, &lim), None);
+        for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            for field in 0..4 {
+                let mut sp = ok;
+                match field {
+                    0 => sp.vx = v,
+                    1 => sp.vy = v,
+                    2 => sp.vz = v,
+                    _ => {
+                        sp.type_mask &= !0x0800;
+                        sp.yaw_rate = v;
+                    }
+                }
+                let sent = bytes(&mut sim, &sp);
+                assert!(
+                    setpoint_over_limit(&sent, &lim).is_some(),
+                    "field {field} = {v}"
+                );
+            }
+            for params in [[v, 10.0], [90.0, v]] {
+                let p = [params[0], params[1], 0.0, 0.0, 0.0, 0.0, 0.0];
+                let sent =
+                    sim.encode_as(COMPANION, id::COMMAND_LONG, &command_long(115, p, (1, 1)));
+                assert!(yaw_over_limit(&sent, &lim).is_some(), "{params:?}");
+            }
+        }
     }
 }
