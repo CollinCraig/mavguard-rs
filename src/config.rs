@@ -69,6 +69,14 @@ fn safe_mode_list() -> String {
 /// 1 Hz HEARTBEAT.
 pub const ARDUPILOT_HEARTBEAT_FLOOR_MS: u64 = 2000;
 
+/// Longest timeout or retry interval accepted anywhere in the file. Every
+/// one of them bounds how long something may go wrong unnoticed, so an extra
+/// digit would switch the check off without a word.
+pub const MAX_TIMEOUT_MS: u64 = 10_000;
+
+/// Most files the audit ring may keep. A rotation touches each one.
+pub const MAX_AUDIT_FILES: u32 = 1000;
+
 /// Configuration error with a message suitable for the operator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
@@ -541,6 +549,26 @@ impl Config {
                 safe_mode_list()
             ));
         }
+        for (key, ms) in [
+            ("[limits] telemetry_timeout_ms", l.telemetry_timeout_ms),
+            (
+                "[watchdog] companion_heartbeat_timeout_ms",
+                w.companion_heartbeat_timeout_ms,
+            ),
+            ("[watchdog] retry_interval_ms", w.retry_interval_ms),
+            (
+                "[watchdog] vehicle_heartbeat_timeout_ms",
+                w.vehicle_heartbeat_timeout_ms,
+            ),
+            (
+                "[watchdog] vehicle_state_timeout_ms",
+                w.vehicle_state_timeout_ms,
+            ),
+        ] {
+            if ms > MAX_TIMEOUT_MS {
+                return err(format!("{key} must be at most {MAX_TIMEOUT_MS}, got {ms}"));
+            }
+        }
         if !(1..=10).contains(&w.escalate_after_refusals) {
             return err("[watchdog] escalate_after_refusals must be between 1 and 10");
         }
@@ -602,8 +630,10 @@ impl Config {
                 "[audit] max_file_bytes must be at least {MIN_FILE_BYTES}"
             ));
         }
-        if a.max_files == 0 {
-            return err("[audit] max_files must be at least 1");
+        if !(1..=MAX_AUDIT_FILES).contains(&a.max_files) {
+            return err(format!(
+                "[audit] max_files must be between 1 and {MAX_AUDIT_FILES}"
+            ));
         }
         if a.dir.as_os_str().is_empty() {
             return err("[audit] dir must not be empty");
@@ -1046,6 +1076,30 @@ dir = "audit"
         assert_eq!(c.guard.supervisor.fallback_mode, 17);
     }
 
+    /// The lower bounds were checked, but one digit too many silently turned
+    /// a watchdog or a staleness check off.
+    #[test]
+    fn timeouts_have_an_upper_bound() {
+        for key in [
+            "companion_heartbeat_timeout_ms",
+            "retry_interval_ms",
+            "vehicle_heartbeat_timeout_ms",
+        ] {
+            assert!(with(&format!("[watchdog]\n{key} = 10000")).is_ok(), "{key}");
+            let e = error_of(with(&format!("[watchdog]\n{key} = 10001")));
+            assert!(e.contains(key) && e.contains("at most 10000"), "{e}");
+        }
+        let e = error_of(with(
+            "[watchdog]\nvehicle_heartbeat_timeout_ms = 10000\nvehicle_state_timeout_ms = 10001",
+        ));
+        assert!(e.contains("vehicle_state_timeout_ms"), "{e}");
+        let e = error_of(replaced(
+            "max_yaw_rate_rad_s = 1.0",
+            "max_yaw_rate_rad_s = 1.0\ntelemetry_timeout_ms = 1500000",
+        ));
+        assert!(e.contains("telemetry_timeout_ms"), "{e}");
+    }
+
     /// M2: a companion identity the guard refuses as spoofed could never
     /// feed the watchdog, so it is a load error.
     #[test]
@@ -1240,6 +1294,11 @@ dir = "audit"
         assert!(error_of(replaced(
             "dir = \"audit\"",
             "dir = \"audit\"\nmax_files = 0"
+        ))
+        .contains("max_files"));
+        assert!(error_of(replaced(
+            "dir = \"audit\"",
+            "dir = \"audit\"\nmax_files = 4000000000"
         ))
         .contains("max_files"));
         assert!(error_of(replaced("dir = \"audit\"", "dir = \"\"")).contains("dir"));
