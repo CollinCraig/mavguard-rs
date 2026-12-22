@@ -81,7 +81,7 @@ cargo run --release --example bench_guard
 ```
 
 The daemon is a single-threaded tokio runtime. One task owns all supervisor
-and policy state, so there are no locks on the data path. A decision is a
+and policy state, so decisions need no locks. A decision is a
 parse, a handful of comparisons and at most one re-encode. The audit log has
 its own writer thread so storage never delays a forwarding decision.
 
@@ -108,12 +108,19 @@ returns, because a mode switch in a lost heartbeat would otherwise go unseen.
   repeatable test.
 - **Unknown means no.** Missing telemetry, NaN in a field the request
   uses, an unsupported frame or an unlisted message is a refusal, never a
-  pass. A field that a setpoint's type mask turns off is not checked.
+  pass. A field that a setpoint's type mask turns off is not checked. The
+  exception is a setting: with `require_valid_telemetry = false`, velocity
+  setpoints pass without a position, so neither the altitude window nor the
+  fence applies to them.
 - **Checked the way the autopilot reads it.** ArduCopter takes a yaw rate of
   1e-8 for "use the default rate" and truncates a 0.5 µs stream interval to
   0. The guard judges those values as the autopilot will act on them.
-- **The stop goes first.** Watchdog frames have their own lane to the flight
-  controller, and companion frames queued before them are thrown away.
+- **The stop goes first, and the pilot before that.** Watchdog frames have
+  their own lane to the flight controller, and companion frames queued before
+  them are thrown away. When the vehicle leaves GUIDED or disarms, whatever is
+  still queued is cancelled. The guard retries a fallback until the autopilot
+  confirms it, but over a dead link it cannot deliver one: keep the
+  autopilot's own failsafes on.
 - **Every resource has a bound.** Parse bytes per peer, peers per endpoint,
   queues, audit records per second and audit disk use, so a runaway client
   costs itself and not the companion that is flying.

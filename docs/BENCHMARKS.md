@@ -44,7 +44,7 @@ corpus in `tests/adversarial_corpus.rs` with fewer frames.
 
 ## Check counts
 
-- `cargo test`: 285 passed, 0 failed, on Windows 11 with Rust 1.100.1 and
+- `cargo test`: 311 passed, 0 failed, on Windows 11 with Rust 1.100.1 and
   again with Rust 1.85.0 (2026-12-22).
 - Live ArduCopter SITL (`cargo test --test sitl_live -- --ignored`): 33 of 33
   checks.

@@ -54,6 +54,7 @@ wiring and flight tests are pending.
 - config/ holds the outdoor and indoor profiles. deploy/mavguard.service is the systemd unit.
 - tests/loopback.rs exercises the daemon over sockets. tests/sitl_live.rs drives ArduCopter SITL.
 - tests/security_regressions.rs holds one regression test per finding of the 2026-12-15 security audit.
+- tests/release_review_regressions.rs holds one regression test per blocking finding of the 2026-12-22 release review.
 - examples/bench_guard/ is the benchmark; tests/adversarial_corpus.rs runs its corpus under cargo test.
 - README.md is the overview: what the guard blocks, quick start, benchmark summary and limits.
 - docs/BENCHMARKS.md keeps the benchmark timings, corpus counts and check counts.

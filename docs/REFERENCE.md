@@ -137,9 +137,16 @@ All limits are in meters, seconds and radians. Altitudes are above home.
 **Altitude window.** `min_alt_m` to `max_alt_m`. The vehicle's altitude is
 taken only from `GLOBAL_POSITION_INT.relative_alt`. A raw local `z` is never
 trusted on its own because ArduCopter measures it from the EKF origin, not
-from home: for `MAV_FRAME_LOCAL_NED` targets the current
+from home: for `MAV_FRAME_LOCAL_NED` targets a
 `LOCAL_POSITION_NED` is used to cancel the origin, and if that message is
-missing the target is refused. Position targets outside the window are moved
+missing the target is refused. The two messages must describe the same
+moment. The guard uses the newest pair whose autopilot timestamps, and whose
+arrival, are at most 100 ms apart, so the origin is off by no more than the
+vehicle moves in that time (0.3 m at 3 m/s). Without such a pair inside
+`telemetry_timeout_ms` the target is refused with
+`position_telemetry_mismatched`. At the default 10 Hz the streams normally
+overlap that closely; at a lower `position_rate_hz` they may not, and
+`LOCAL_NED` position targets can then be refused. Position targets outside the window are moved
 onto its edge. Vertical velocity is limited so the vehicle cannot cross an
 edge within `velocity_horizon_s`. `NAV_TAKEOFF` altitude is clamped into the
 window.
@@ -181,10 +188,12 @@ frames are refused unless `allow_absolute_alt_frames` is set. Terrain frames,
 acceleration and force setpoints, partial axis masks and non-finite values
 are refused.
 
-**Stale telemetry.** With `require_valid_telemetry` (default), every motion
-request is refused when there is no `GLOBAL_POSITION_INT` newer than
-`telemetry_timeout_ms`. A limit that cannot be evaluated is treated as
-violated.
+**Stale telemetry.** With `require_valid_telemetry` (default), every setpoint
+and takeoff request is refused when there is no `GLOBAL_POSITION_INT` newer than
+`telemetry_timeout_ms`. With it set to false, position targets that need the
+vehicle's position are still refused, but velocity setpoints are forwarded
+without one: the speed and yaw rate limits apply, the altitude window and the
+geofence do not, because there is nothing to check them against.
 
 **Commands.** `COMMAND_LONG` and `COMMAND_INT` are default-deny. Only
 commands on the allowlist are forwarded, and only commands the guard knows
@@ -196,9 +205,9 @@ how to validate can be put on the allowlist:
 | `NAV_LAND`, `NAV_RETURN_TO_LAUNCH` | none |
 | `DO_SET_MODE` | custom mode must be in `allowed_modes`, which can never contain `guided_mode` |
 | `COMPONENT_ARM_DISARM` | forced arm and forced disarm refused. Arming (param1 1) is refused with `arm_not_allowed` unless `allow_arm` is true, so with the default only a normal disarm is forwarded |
-| `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s`. Rate 0, or one so small that ArduPilot takes it for 0 and uses its default slew rate, is replaced with the limit. Negative rates are refused |
+| `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s`. Rate 0, or one so small that ArduPilot takes it for 0 and uses its default slew rate, is replaced with the limit. Negative rates are refused. A limit that would itself be taken for 0 is a startup error |
 | `DO_CHANGE_SPEED` | clamped to the rate limits |
-| `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz, stopped or reset to the autopilot's default rate. An interval under 1 µs counts as a reset, because the autopilot truncates it to 0. A companion can change each of them at most once in 5 s, because ArduPilot restarts the interval on every request |
+| `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz or below two messages per freshness timeout (`vehicle_state_timeout_ms` for `HEARTBEAT`, `telemetry_timeout_ms` for the positions), stopped or reset to the autopilot's default rate. An interval under 1 µs counts as a reset, because the autopilot truncates it to 0. A companion can change each of them at most once in 5 s, because ArduPilot restarts the interval on every request |
 
 A second list can never be allowlisted, whatever the configuration says:
 `DO_FENCE_ENABLE`, `DO_SET_SERVO`, `DO_REPEAT_SERVO`, `DO_SET_RELAY`,
@@ -268,7 +277,8 @@ once.
 
 The companion must send `HEARTBEAT`. If none arrives for
 `companion_heartbeat_timeout_ms` (default 500) while the vehicle is armed in
-GUIDED, the guard:
+GUIDED, the guard trips. A heartbeat that arrives after the deadline but
+before the guard's next 10 ms tick does not undo that. The guard then:
 
 1. sends a zero-velocity `SET_POSITION_TARGET_LOCAL_NED` at once.
    ArduCopter 4.7 acts on it only in a guided mode (GUIDED, GUIDED_NOGPS,
@@ -295,7 +305,10 @@ GUIDED, the guard:
    repeats both every `retry_interval_ms` until the autopilot reports the new
    mode. A command counts as refused when an autopilot heartbeat from at
    least half a retry interval later still reports GUIDED (ArduCopter
-   refuses LOITER without a position estimate). After
+   refuses LOITER without a position estimate). Each such heartbeat counts
+   as one refusal, however many commands went out before it, and a retry
+   does not restart the wait for the command before it, so retries that are
+   faster than the heartbeat cannot postpone the escalation. After
    `escalate_after_refusals` refusals (default 2) the retries command
    `escalation_mode` (default 9, LAND) instead, written to the audit log
    with `escalated: true` and announced as `WATCHDOG ESCALATE`. LAND needs
@@ -322,6 +335,23 @@ and stream requests, are still sent. Bytes already handed to the operating
 system cannot be overtaken. That matters on a slow TCP link, see
 [Slow TCP autopilot links](#slow-tcp-autopilot-links).
 
+When an autopilot heartbeat shows that the vehicle left GUIDED or disarmed,
+everything still queued for it in both lanes is cancelled, including, on TCP
+and serial, a frame the link writer has taken but the link has not begun to
+accept. Otherwise a LOITER held up by a slow link could override the mode the
+pilot had just chosen. Fallback frames dropped before they reach the link writer's queue are
+audited as `queued_fallback_cancelled`. Frames cancelled inside that queue
+leave no record of their own, only the mode change that caused it.
+
+What this does not guarantee is delivery. A fallback frame can be lost on the
+wire, dropped when the urgent queue of a stalled link is full, or discarded
+because the link is down, and `WATCHDOG_TRIP` records that the guard issued it
+and not that it arrived. The retries cover single losses. If the link stays
+dead, only the autopilot's own failsafes and the onboard Lua watchdog can act.
+In the other direction, bytes the operating system or the serial adapter has
+already accepted cannot be recalled, so one mode command that was already on
+its way when the pilot switched can still arrive after the switch.
+
 The block is latched. A heartbeat that comes back does not restore control:
 the vehicle has to leave GUIDED and be put back into GUIDED (by the pilot or
 a ground station) while the companion is alive. On the ground, a silent
@@ -331,7 +361,10 @@ it heartbeats again.
 ### Pilot override
 
 The guard follows the autopilot's `HEARTBEAT`, accepted only from the
-configured `vehicle_sysid` and `vehicle_compid`. The moment that heartbeat
+configured `vehicle_sysid` and `vehicle_compid`. A heartbeat without
+`MAV_MODE_FLAG_CUSTOM_MODE_ENABLED` in `base_mode` does not say which mode the
+vehicle is in, so it is ignored, and control goes stale if no other arrives.
+The moment that heartbeat
 shows a mode other than GUIDED, the guard enters `YIELDED_TO_PILOT`, writes
 `PILOT_OVERRIDE`, drops every companion setpoint and answers every control
 command with `MAV_RESULT_DENIED`, including `DO_SET_MODE` back to GUIDED. A
@@ -407,8 +440,9 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
   companion bytes forwarded just before. Otherwise an autopilot that loses a
   few bytes on the link could decode the hidden frame. A frame that straddles
   one of the guard's own frames is not checked.
-- **MAVLink 1 length check.** A MAVLink 1 header whose length is larger than
-  its message allows is rejected at the header, without waiting for the rest
+- **MAVLink 1 length check.** MAVLink 1 neither truncates payloads nor carries
+  extension fields, so every message has exactly one valid length. A header
+  with any other length is rejected at the header, without waiting for the rest
   of the frame or computing a checksum, so a stream of `0xFE` bytes costs no
   CRC work.
 
@@ -568,12 +602,16 @@ mavguard does not authenticate clients.
 | `max_horiz_speed_mps` | required | Horizontal speed limit |
 | `max_climb_rate_mps` | required | Climb rate limit |
 | `max_descent_rate_mps` | required | Descent rate limit |
-| `max_yaw_rate_rad_s` | required | Yaw rate limit |
+| `max_yaw_rate_rad_s` | required | Yaw rate limit, at least 1e-5 deg/s (1.75e-7 rad/s). ArduCopter takes a slower rate for 0 |
 | `require_valid_telemetry` | true | Refuse motion without a fresh position |
 | `telemetry_timeout_ms` | 1500 | Age at which telemetry is stale, 100 to 10000 |
 | `allow_absolute_alt_frames` | false | Accept AMSL frames, converted through home altitude |
 | `allow_position_targets` | true | Accept position targets at all |
 | `velocity_horizon_s` | 3.0 | Look-ahead for slowing near a limit, 0.1 to 10. Keep it at or above the autopilot's `GUID_TIMEOUT` |
+
+Clamped values are sent as 32-bit floats. A limit that would become 0,
+subnormal or infinite as one is a startup error, as is a ceiling that would
+round down to the floor.
 
 ### `[commands]`
 
@@ -638,7 +676,7 @@ One JSON object per line in `mavguard-audit.jsonl`, rotated to
 
 | Field | Meaning |
 | --- | --- |
-| `seq` | Monotonic sequence number, continued across restarts. A gap means lost records |
+| `seq` | Monotonic sequence number, continued across restarts. A gap means records were lost after they were numbered. A record that could not be queued or written gets no number and leaves no gap, see below |
 | `ts` | UTC wall clock, RFC 3339, milliseconds |
 | `mono_ms` | Milliseconds since the daemon started, unaffected by clock steps |
 | `event` | `ALLOWED`, `CLAMPED`, `DENIED`, `WATCHDOG_TRIP`, `PILOT_OVERRIDE`, `SYSTEM` |
@@ -670,11 +708,20 @@ which the SITL test checks against the daemon's own counters.
 
 Durability: `DENIED`, `WATCHDOG_TRIP`, `PILOT_OVERRIDE` and `SYSTEM` records
 are synced to storage as they are written. `ALLOWED` and `CLAMPED` records
-are synced on a timer. Records are appended whole. On startup a torn final
+are synced on a timer, so a power cut can lose the most recent ones. On startup a torn final
 line left by a power cut is repaired and the sequence resumes from the last
 complete record. If the active file is removed while the daemon runs, the next
-rotation starts a new one and keeps the older files. If the writer cannot keep up, records are dropped rather
-than delaying a decision, and the number dropped is itself recorded.
+rotation starts a new one and keeps the older files. If a rotation moves the
+active file away and cannot create a new one, nothing is written until it can:
+the rotated files are never appended to.
+
+Retention is bounded, not guaranteed. The ring keeps the newest `max_files`
+files of `max_file_bytes` each and deletes older records of every kind,
+watchdog trips included. If the writer cannot keep up, records are dropped
+rather than delaying a decision, and the number dropped is itself recorded. A
+record that fails to be written, on a full disk for example, is lost and
+reported on stderr, at most once every 10 seconds. The guard keeps flying and
+filtering without its log. Copy the files off the vehicle if they matter.
 
 ## Deployment on a Raspberry Pi 5
 
@@ -759,7 +806,7 @@ cargo test
 | --- | --- |
 | `cargo fmt --all --check` | pass |
 | `cargo clippy --workspace --all-targets -- -D warnings` | pass, 0 warnings |
-| `cargo test` | 285 passed, 0 failed (Windows 11 x86-64, 2026-12-22): 254 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, 11 security regression, 3 adversarial corpus and 7 property tests |
+| `cargo test` | 311 passed, 0 failed (Windows 11 x86-64, 2026-12-22): 271 unit tests, 10 loopback tests that run the daemon over real TCP and UDP sockets, 11 security regression, 8 release review regression, 4 adversarial corpus and 7 property tests |
 | `cargo test --test sitl_live -- --ignored` | 1 passed: 33 of 33 checks against live ArduCopter SITL |
 | `cargo build --release` | 1,229,408 byte stripped binary (x86-64, glibc) |
 | ARM64 cross build (musl, static) | 1,159,296 byte stripped binary. Built on x86-64, not executed there |
@@ -776,6 +823,10 @@ code before the fix, except the UDP peer test, which needs the new `fc_peer` set
 compile. In a release build 4 MiB of `0xFE` now parses in 33 ms with no
 checksum computed, and a companion flooded with 3.5 GB over 2.5 s by a second
 local connection still had all 50 of its setpoints forwarded.
+
+The release review of 2026-12-22 found seven blocking bugs.
+`tests/release_review_regressions.rs` has at least one test for each, RR-1 to
+RR-7, and all of them fail on the code that was reviewed.
 
 The unit tests cover the codec against pymavlink reference frames (CRC,
 CRC_EXTRA, truncation, zero extension, signing, MAVLink 1, resynchronization
