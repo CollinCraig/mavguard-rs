@@ -35,7 +35,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, timeout, Instant};
 
 /// Default UART speed (Pixhawk TELEM2 high-rate companion link).
@@ -44,11 +44,10 @@ pub const DEFAULT_BAUD: u32 = 921_600;
 pub const MAX_PEERS: usize = 8;
 /// UDP peers idle for longer than this are forgotten.
 pub const UDP_PEER_IDLE: Duration = Duration::from_secs(30);
-
-/// With [`MAX_PEERS`] UDP peers known, a new one may replace only a peer that
-/// has been silent for this long. Otherwise a sender that rotates its source
-/// port would evict an active companion and its parse-budget reserve.
-const UDP_EVICT_IDLE: Duration = Duration::from_secs(2);
+/// A UDP peer heard from within this time keeps its slot when all
+/// [`MAX_PEERS`] are taken. A newcomer can only replace a quieter one, so a
+/// sender that rotates its source port cannot push out a live companion.
+pub const UDP_PEER_PROTECTED: Duration = Duration::from_secs(5);
 
 const READ_BUF: usize = 4096;
 const CLIENT_QUEUE: usize = 512;
@@ -249,6 +248,11 @@ pub const URGENT_QUEUE: usize = 64;
 /// The urgent lane is always emptied before the normal lane is looked at, so
 /// frames queued there overtake everything already waiting in the normal
 /// lane and are never dropped because the normal lane is full.
+///
+/// Taking an urgent frame also throws the waiting normal lane away. Those
+/// frames were forwarded before the safety action was decided: delivered
+/// after the watchdog's zero-velocity setpoint, an old companion setpoint
+/// would set the vehicle moving again.
 #[derive(Debug)]
 struct OutQueue {
     urgent: mpsc::Receiver<Outbound>,
@@ -261,7 +265,10 @@ impl OutQueue {
     async fn recv(&mut self) -> Option<Outbound> {
         tokio::select! {
             biased;
-            Some(m) = self.urgent.recv() => Some(m),
+            Some(m) = self.urgent.recv() => {
+                while self.normal.try_recv().is_ok() {}
+                Some(m)
+            }
             m = self.normal.recv() => match m {
                 Some(m) => Some(m),
                 // Both senders live in the same handle. Deliver whatever is
@@ -442,6 +449,10 @@ async fn drain_for(out_rx: &mut OutQueue, delay: Duration) -> bool {
 
 /// Shuttle bytes between one stream and the daemon until either side fails.
 /// Returns the reason the stream ended, or `None` when the daemon went away.
+///
+/// Both directions run side by side: a peer that is slow to accept data must
+/// not stop its own bytes, the autopilot's heartbeat among them, from being
+/// read.
 async fn pump_stream<S>(
     stream: S,
     peer: PeerId,
@@ -452,28 +463,39 @@ async fn pump_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let (mut rd, mut wr) = tokio::io::split(stream);
+    let (rd, mut wr) = tokio::io::split(stream);
+    let write = async {
+        while let Some(out) = out_rx.recv().await {
+            if let Err(e) = wr.write_all(&out.bytes).await {
+                return Some(format!("write error: {e}"));
+            }
+        }
+        None
+    };
+    tokio::select! {
+        end = read_stream(rd, peer, link, events) => end,
+        end = write => end,
+    }
+}
+
+/// Report everything read from one stream to the daemon. Returns the reason
+/// the stream ended, or `None` when the daemon went away.
+async fn read_stream<R>(mut rd: R, peer: PeerId, link: LinkId, events: &EventTx) -> Option<String>
+where
+    R: AsyncRead + Unpin,
+{
     let mut buf = vec![0u8; READ_BUF];
     loop {
-        tokio::select! {
-            r = rd.read(&mut buf) => match r {
-                Ok(0) => return Some("closed by peer".into()),
-                Ok(n) => {
-                    let ev = LinkEvent::Data { peer, bytes: buf[..n].to_vec() };
-                    if events.send((link, ev)).await.is_err() {
-                        return None;
-                    }
+        match rd.read(&mut buf).await {
+            Ok(0) => return Some("closed by peer".into()),
+            Ok(n) => {
+                let bytes = buf[..n].to_vec();
+                let ev = LinkEvent::Data { peer, bytes };
+                if events.send((link, ev)).await.is_err() {
+                    return None;
                 }
-                Err(e) => return Some(format!("read error: {e}")),
-            },
-            m = out_rx.recv() => match m {
-                Some(out) => {
-                    if let Err(e) = wr.write_all(&out.bytes).await {
-                        return Some(format!("write error: {e}"));
-                    }
-                }
-                None => return None,
-            },
+            }
+            Err(e) => return Some(format!("read error: {e}")),
         }
     }
 }
@@ -571,41 +593,44 @@ async fn serial_task(path: String, baud: u32, link: LinkId, events: EventTx, mut
 /// stopped reading for this long is disconnected.
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// The listener's side of one `tcp-listen` client. Dropping it ends the
+/// client's I/O task, also while that task is stuck in a write.
+struct Client {
+    tx: mpsc::Sender<Arc<[u8]>>,
+    _alive: oneshot::Sender<()>,
+}
+
 async fn tcp_client_io(
     stream: TcpStream,
     peer: PeerId,
     link: LinkId,
     events: EventTx,
     mut rx: mpsc::Receiver<Arc<[u8]>>,
+    dropped: oneshot::Receiver<()>,
 ) {
-    let (mut rd, mut wr) = stream.into_split();
-    let mut buf = vec![0u8; READ_BUF];
-    let reason = loop {
-        tokio::select! {
-            r = rd.read(&mut buf) => match r {
-                Ok(0) => break "closed by peer".to_string(),
-                Ok(n) => {
-                    let ev = LinkEvent::Data { peer, bytes: buf[..n].to_vec() };
-                    if events.send((link, ev)).await.is_err() {
-                        return;
-                    }
-                }
-                Err(e) => break format!("read error: {e}"),
-            },
-            m = rx.recv() => match m {
-                Some(bytes) => {
-                    // Without the limit this task would wait for ever for a
-                    // client that does not read, holding its socket open.
-                    match timeout(CLIENT_WRITE_TIMEOUT, wr.write_all(&bytes)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => break format!("write error: {e}"),
-                        Err(_) => break "dropped: client too slow".to_string(),
-                    }
-                }
-                // The listener dropped this client (queue overflow).
-                None => break "dropped: client too slow".to_string(),
-            },
+    let (rd, mut wr) = stream.into_split();
+    let write = async {
+        while let Some(bytes) = rx.recv().await {
+            // Without the limit a client that stopped reading would keep its
+            // slot until its queue overflows, which may take very long.
+            match timeout(CLIENT_WRITE_TIMEOUT, wr.write_all(&bytes)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => return format!("write error: {e}"),
+                Err(_) => break,
+            }
         }
+        "dropped: client too slow".to_string()
+    };
+    let reason = tokio::select! {
+        end = read_stream(rd, peer, link, &events) => match end {
+            Some(reason) => reason,
+            None => return,
+        },
+        reason = write => reason,
+        // The listener dropped this client (queue overflow). A client that
+        // reads nothing leaves the write above blocked for good, so the write
+        // alone would never notice.
+        _ = dropped => "dropped: client too slow".to_string(),
     };
     let _ = events.send((link, LinkEvent::Down { peer, reason })).await;
 }
@@ -616,7 +641,7 @@ async fn tcp_listen_task(
     events: EventTx,
     mut out_rx: OutQueue,
 ) {
-    let mut clients: HashMap<PeerId, mpsc::Sender<Arc<[u8]>>> = HashMap::new();
+    let mut clients: HashMap<PeerId, Client> = HashMap::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -624,7 +649,7 @@ async fn tcp_listen_task(
                     sleep(Duration::from_millis(50)).await;
                     continue;
                 };
-                clients.retain(|_, tx| !tx.is_closed());
+                clients.retain(|_, c| !c.tx.is_closed());
                 if clients.len() >= MAX_PEERS {
                     crate::log::warn(&format!(
                         "tcp-listen: refusing {remote}, {MAX_PEERS} clients already connected"
@@ -635,12 +660,13 @@ async fn tcp_listen_task(
                 let _ = stream.set_nodelay(true);
                 let peer = next_peer();
                 let (tx, rx) = mpsc::channel(CLIENT_QUEUE);
-                clients.insert(peer, tx);
+                let (alive, dropped) = oneshot::channel();
+                clients.insert(peer, Client { tx, _alive: alive });
                 let up = LinkEvent::Up { peer, desc: format!("tcp-client {remote}") };
                 if events.send((link, up)).await.is_err() {
                     return;
                 }
-                tokio::spawn(tcp_client_io(stream, peer, link, events.clone(), rx));
+                tokio::spawn(tcp_client_io(stream, peer, link, events.clone(), rx, dropped));
             }
             m = out_rx.recv() => {
                 let Some(out) = m else { return };
@@ -648,7 +674,7 @@ async fn tcp_listen_task(
                     Some(peer) => {
                         let gone = clients
                             .get(&peer)
-                            .is_some_and(|tx| tx.try_send(out.bytes).is_err());
+                            .is_some_and(|c| c.tx.try_send(out.bytes).is_err());
                         if gone {
                             clients.remove(&peer);
                         }
@@ -656,7 +682,7 @@ async fn tcp_listen_task(
                     None => {
                         // A client that cannot keep up is disconnected rather
                         // than allowed to stall telemetry for the others.
-                        clients.retain(|_, tx| tx.try_send(out.bytes.clone()).is_ok());
+                        clients.retain(|_, c| c.tx.try_send(out.bytes.clone()).is_ok());
                     }
                 }
             }
@@ -706,13 +732,16 @@ async fn udp_task(
                     continue;
                 };
                 let now = Instant::now();
+                let oldest = peers
+                    .iter()
+                    .min_by_key(|(_, p)| p.last_seen)
+                    .map(|(a, p)| (*a, p.id, now.duration_since(p.last_seen)));
+                let full = peers.len() >= MAX_PEERS;
                 let accepted = match mode {
                     UdpPeers::Many => {
-                        peers.len() < MAX_PEERS
+                        !full
                             || peers.contains_key(&from)
-                            || peers
-                                .values()
-                                .any(|p| now.duration_since(p.last_seen) >= UDP_EVICT_IDLE)
+                            || oldest.is_some_and(|(_, _, quiet)| quiet >= UDP_PEER_PROTECTED)
                     }
                     UdpPeers::Fixed(f) => f == from,
                     // One peer only: it must match the configured address,
@@ -741,12 +770,8 @@ async fn udp_task(
                         p.id
                     }
                     None => {
-                        if peers.len() >= MAX_PEERS {
-                            let oldest = peers
-                                .iter()
-                                .min_by_key(|(_, p)| p.last_seen)
-                                .map(|(a, p)| (*a, p.id));
-                            if let Some((addr, old)) = oldest {
+                        if full {
+                            if let Some((addr, old, _)) = oldest {
                                 peers.remove(&addr);
                                 let down = LinkEvent::Down {
                                     peer: old,
@@ -818,7 +843,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn urgent_lane_overtakes_a_full_normal_lane() {
+    async fn urgent_lane_replaces_a_full_normal_lane() {
         let (normal_tx, normal) = mpsc::channel::<Outbound>(8);
         let (urgent_tx, urgent) = mpsc::channel::<Outbound>(URGENT_QUEUE);
         let mut queue = OutQueue { urgent, normal };
@@ -838,32 +863,22 @@ mod tests {
         let (etx, _erx) = mpsc::channel(16);
         let pump =
             tokio::spawn(async move { pump_stream(near, 1, FC_TEST_LINK, &etx, &mut queue).await });
-        let mut got = [0u8; 20];
+        let mut got = [0u8; 4];
         timeout(Duration::from_secs(5), far.read_exact(&mut got))
             .await
             .expect("bytes arrive")
             .unwrap();
-        assert_eq!(&got[..4], b"U1U2");
-        assert_eq!(
-            &got[4..],
-            &[b'n', 0, b'n', 1, b'n', 2, b'n', 3, b'n', 4, b'n', 5, b'n', 6, b'n', 7]
-        );
+        assert_eq!(&got, b"U1U2");
 
-        // An urgent frame queued behind a later backlog overtakes it too.
-        for i in 0..8u8 {
-            normal_tx.try_send(outbound(&[b'm', i])).unwrap();
-        }
-        urgent_tx.try_send(outbound(b"U3")).unwrap();
-        let mut got = [0u8; 18];
+        // The backlog was forwarded before the safety action, so none of it
+        // may follow. What the guard forwards afterwards does.
+        normal_tx.try_send(outbound(b"new")).unwrap();
+        let mut got = [0u8; 3];
         timeout(Duration::from_secs(5), far.read_exact(&mut got))
             .await
             .expect("bytes arrive")
             .unwrap();
-        let at = got.windows(2).position(|w| w == b"U3").expect("U3 sent");
-        assert!(
-            at <= 2,
-            "at most one frame already being written may precede it, found at byte {at}"
-        );
+        assert_eq!(&got, b"new");
 
         // Dropping the handle ends the pump after the lanes are empty.
         drop((normal_tx, urgent_tx));
@@ -883,7 +898,6 @@ mod tests {
         urgent_tx.try_send(outbound(b"u")).unwrap();
         drop((normal_tx, urgent_tx));
         assert_eq!(&*queue.recv().await.unwrap().bytes, b"u");
-        assert_eq!(&*queue.recv().await.unwrap().bytes, b"n");
         assert!(queue.recv().await.is_none());
 
         let (normal_tx, normal) = mpsc::channel::<Outbound>(4);
@@ -1074,6 +1088,68 @@ mod tests {
         assert_eq!(&buf, b"again");
     }
 
+    /// A client that never reads leaves its writer blocked. It used to be
+    /// forgotten by the listener but never closed, so its socket, task and
+    /// parser stayed around and its slot could be taken again and again.
+    #[tokio::test]
+    async fn tcp_client_that_stops_reading_is_disconnected() {
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = "tcp-listen://127.0.0.1:0".parse().unwrap();
+        let link = spawn_link(&ep, 1, etx, 64).await.unwrap();
+        let mut stalled = TcpStream::connect(link.local_addr.unwrap()).await.unwrap();
+        let peer = expect_up(&mut erx).await;
+
+        // Large chunks fill the socket buffers and then the client's queue.
+        let chunk = [0u8; 65_536];
+        let down = timeout(T, async {
+            loop {
+                tokio::select! {
+                    ev = next_event(&mut erx) => return ev,
+                    r = link.out.send(out(None, &chunk)) => r.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("the stalled client is dropped");
+        match down {
+            LinkEvent::Down { peer: p, reason } => {
+                assert_eq!(p, peer);
+                assert!(reason.contains("too slow"), "{reason}");
+            }
+            other => panic!("expected Down, got {other:?}"),
+        }
+        // The socket is closed as well: the client drains what was buffered
+        // and then sees the end of the stream.
+        let mut buf = vec![0u8; 1 << 20];
+        timeout(T, async {
+            while matches!(stalled.read(&mut buf).await, Ok(n) if n > 0) {}
+        })
+        .await
+        .expect("connection closed");
+    }
+
+    /// While the flight controller is slow to accept data its heartbeats
+    /// still have to reach the guard.
+    #[tokio::test]
+    async fn a_blocked_write_does_not_stop_the_reader() {
+        let (normal_tx, normal) = mpsc::channel::<Outbound>(8);
+        let (_urgent_tx, urgent) = mpsc::channel::<Outbound>(URGENT_QUEUE);
+        let mut queue = OutQueue { urgent, normal };
+        let (near, mut far) = tokio::io::duplex(8);
+        let (etx, mut erx) = mpsc::channel(16);
+        tokio::spawn(async move { pump_stream(near, 1, FC_TEST_LINK, &etx, &mut queue).await });
+        // More than the pipe holds, and nobody reads it. The first byte shows
+        // that the write has started.
+        normal_tx.send(outbound(&[b'x'; 64])).await.unwrap();
+        let mut first = [0u8; 1];
+        timeout(T, far.read_exact(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        far.write_all(b"hb").await.unwrap();
+        assert_eq!(expect_data(&mut erx, 1).await, b"hb");
+    }
+
     #[tokio::test]
     async fn tcp_client_reconnects_and_discards_stale_output() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1133,6 +1209,50 @@ mod tests {
         assert_eq!(&buf[..n], b"both");
         let (n, _) = timeout(T, b.recv_from(&mut buf)).await.unwrap().unwrap();
         assert_eq!(&buf[..n], b"both");
+    }
+
+    /// A sender that rotates its source port used to evict the companion:
+    /// its next heartbeat then came from a brand new peer, without the
+    /// parse budget reserve an established one has.
+    #[tokio::test]
+    async fn udp_port_rotation_does_not_evict_a_live_companion() {
+        let (etx, mut erx) = mpsc::channel(64);
+        let ep: Endpoint = "udp://127.0.0.1:0".parse().unwrap();
+        let link = spawn_link(&ep, 1, etx, 64).await.unwrap();
+        let addr = link.local_addr.unwrap();
+        let companion = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        companion.send_to(b"hb", addr).await.unwrap();
+        let peer = expect_up(&mut erx).await;
+        assert_eq!(expect_data(&mut erx, peer).await, b"hb");
+
+        // The other slots fill up, and every further port is refused.
+        let mut ports = Vec::new();
+        for _ in 1..MAX_PEERS {
+            let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            s.send_to(b"flood", addr).await.unwrap();
+            let p = expect_up(&mut erx).await;
+            assert_eq!(expect_data(&mut erx, p).await, b"flood");
+            ports.push(s);
+        }
+        let late = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        late.send_to(b"flood", addr).await.unwrap();
+        assert_eq!(
+            expect_refused(&mut erx, late.local_addr().unwrap()).await,
+            1
+        );
+        late.send_to(b"flood", addr).await.unwrap();
+        companion.send_to(b"hb2", addr).await.unwrap();
+        loop {
+            match next_event(&mut erx).await {
+                // Reported again if more than a second has passed.
+                LinkEvent::Refused { .. } => {}
+                LinkEvent::Data { peer: p, bytes } => {
+                    assert_eq!((p, bytes.as_slice()), (peer, &b"hb2"[..]));
+                    break;
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

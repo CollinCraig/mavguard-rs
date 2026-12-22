@@ -610,6 +610,8 @@ async fn mg8_byte_flood_from_one_peer_does_not_lock_out_the_companion() {
     )
     .await;
     let cs = comp.sender();
+    let offered = Arc::new(AtomicU64::new(0));
+    let offered_by_companion = offered.clone();
     tokio::spawn(async move {
         loop {
             cs.send(id::HEARTBEAT, &companion_heartbeat());
@@ -617,6 +619,7 @@ async fn mg8_byte_flood_from_one_peer_does_not_lock_out_the_companion() {
                 id::SET_POSITION_TARGET_LOCAL_NED,
                 &velocity_setpoint(1.0, 0.0, 0.0),
             );
+            offered_by_companion.fetch_add(1, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
@@ -646,7 +649,9 @@ async fn mg8_byte_flood_from_one_peer_does_not_lock_out_the_companion() {
         });
     }
     let window = Duration::from_millis(2500);
+    let offered_before = offered.load(Ordering::Relaxed);
     let frames = fc.collect_for(window).await;
+    let offered = (offered.load(Ordering::Relaxed) - offered_before) as usize;
     flooding.store(false, Ordering::Relaxed);
     let _ = stop_tx.send(());
     let _ = join.await;
@@ -665,13 +670,20 @@ async fn mg8_byte_flood_from_one_peer_does_not_lock_out_the_companion() {
             .filter(|e| e.kind == kind && e.reason == reason)
             .count()
     };
-    eprintln!("flooded {sent} bytes, {setpoints} companion setpoints forwarded during the flood");
+    eprintln!(
+        "flooded {sent} bytes, {setpoints} of {offered} companion setpoints forwarded during the flood"
+    );
     assert_eq!(count(Kind::WatchdogTrip, "companion_heartbeat_timeout"), 0);
     assert_eq!(count(Kind::System, "vehicle_heartbeat_lost"), 0);
     assert_eq!(count(Kind::System, "telemetry_stale"), 0);
     assert_eq!(count(Kind::Denied, "watchdog_tripped"), 0);
-    // 50 setpoints were sent during the window; most must get through.
-    assert!(setpoints >= 25, "only {setpoints} setpoints forwarded");
+    // About 50 are sent during the window, fewer on a machine busy with
+    // other work. Most of what was sent must get through.
+    assert!(offered >= 10, "the companion only sent {offered} setpoints");
+    assert!(
+        setpoints * 4 >= offered * 3,
+        "only {setpoints} of {offered} setpoints forwarded"
+    );
     assert!(count(Kind::System, "companion_rate_limited") >= 1);
     assert!(
         sent > 4 * 1024 * 1024,
