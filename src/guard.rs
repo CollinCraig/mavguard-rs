@@ -225,7 +225,8 @@ const CLASS_LINK_EVENT: u32 = u32::MAX - 3;
 impl Guard {
     /// Create the core. `now_ms` is the monotonic start time.
     pub fn new(cfg: GuardConfig, audit: Box<dyn AuditSink>, now_ms: u64) -> Self {
-        let policy = PolicyEngine::new(cfg.policy.clone());
+        let policy = PolicyEngine::new(cfg.policy.clone())
+            .with_heartbeat_freshness_ms(cfg.supervisor.vehicle_state_timeout_ms);
         let supervisor = Supervisor::new(cfg.supervisor.clone(), now_ms);
         let coalescer = Coalescer::new(cfg.coalesce_window_ms);
         let next_stats_ms = now_ms + cfg.stats_interval_ms;

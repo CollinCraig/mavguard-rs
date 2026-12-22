@@ -10,7 +10,7 @@ use crate::log::{parse_level, Level};
 use crate::mavlink_v2::msg_info;
 use crate::policy::{
     cmd, is_blocked_command, parse_command, supported_command, CommandRules, Limits, PolicyConfig,
-    DEFAULT_PASSTHROUGH, NEVER_PASSTHROUGH,
+    DEFAULT_PASSTHROUGH, MIN_YAW_RATE_DEG_S, NEVER_PASSTHROUGH,
 };
 use crate::supervisor::SupervisorConfig;
 use crate::transport::Endpoint;
@@ -307,14 +307,22 @@ pub struct Config {
     pub log_level: Level,
 }
 
+/// Check a limit that must be positive. Clamped values are sent as 32-bit
+/// floats, so the limit must also survive the conversion: a tiny one would
+/// become 0, which some commands read as "use the default", and a huge one
+/// would become infinity.
 fn positive(name: &str, v: f64) -> Result<(), ConfigError> {
-    if v.is_finite() && v > 0.0 {
-        Ok(())
-    } else {
-        err(format!(
+    if !(v.is_finite() && v > 0.0) {
+        return err(format!(
             "[limits] {name} must be a positive number, got {v}"
-        ))
+        ));
     }
+    if !(v as f32).is_normal() {
+        return err(format!(
+            "[limits] {name} must fit a 32-bit float, got {v:e}"
+        ));
+    }
+    Ok(())
 }
 
 impl Config {
@@ -414,11 +422,26 @@ impl Config {
                 l.max_alt_m, l.min_alt_m
             ));
         }
+        let (min_wire, max_wire) = (l.min_alt_m as f32, l.max_alt_m as f32);
+        if !(max_wire.is_finite() && max_wire > min_wire) {
+            return err(format!(
+                "[limits] max_alt_m ({:e}) must fit a 32-bit float and stay greater than min_alt_m ({:e}) as one",
+                l.max_alt_m, l.min_alt_m
+            ));
+        }
         positive("max_radius_m", l.max_radius_m)?;
         positive("max_horiz_speed_mps", l.max_horiz_speed_mps)?;
         positive("max_climb_rate_mps", l.max_climb_rate_mps)?;
         positive("max_descent_rate_mps", l.max_descent_rate_mps)?;
         positive("max_yaw_rate_rad_s", l.max_yaw_rate_rad_s)?;
+        // CONDITION_YAW carries the limit in deg/s.
+        let max_deg_s = l.max_yaw_rate_rad_s.to_degrees() as f32;
+        if !(max_deg_s.is_finite() && max_deg_s >= MIN_YAW_RATE_DEG_S) {
+            return err(format!(
+                "[limits] max_yaw_rate_rad_s must be at least {MIN_YAW_RATE_DEG_S:e} deg/s and fit a 32-bit float in deg/s, got {:e} rad/s: ArduCopter takes a slower rate for 0 and turns at its default rate",
+                l.max_yaw_rate_rad_s
+            ));
+        }
         if !(l.velocity_horizon_s.is_finite() && (0.1..=10.0).contains(&l.velocity_horizon_s)) {
             return err(format!(
                 "[limits] velocity_horizon_s must be between 0.1 and 10, got {}",
@@ -949,6 +972,67 @@ dir = "audit"
             "max_yaw_rate_rad_s = 1.0\nvelocity_horizon_s = 0.0"
         ))
         .contains("velocity_horizon_s"));
+    }
+
+    /// Limits are checked as 64-bit floats and sent as 32-bit ones. A yaw
+    /// rate limit of 1e-50 used to be accepted and clamp to 0, which
+    /// ArduCopter reads as "default slew rate", and 1e40 clamped to infinity.
+    #[test]
+    fn limits_that_do_not_survive_as_32_bit_floats_are_rejected() {
+        for (key, line) in [
+            ("max_radius_m", "max_radius_m = 100.0"),
+            ("max_horiz_speed_mps", "max_horiz_speed_mps = 5.0"),
+            ("max_climb_rate_mps", "max_climb_rate_mps = 2.0"),
+            ("max_descent_rate_mps", "max_descent_rate_mps = 1.5"),
+            ("max_yaw_rate_rad_s", "max_yaw_rate_rad_s = 1.0"),
+        ] {
+            // 1e-40 is a subnormal 32-bit float, which autopilots may flush
+            // to 0.
+            for bad in ["1e-50", "1e-40", "1e40"] {
+                let e = error_of(replaced(line, &format!("{key} = {bad}")));
+                assert!(e.contains(key) && e.contains("32-bit"), "{bad}: {e}");
+            }
+        }
+        for bad in ["1e40", "2.00000000001"] {
+            let e = error_of(replaced("max_alt_m = 30.0", &format!("max_alt_m = {bad}")));
+            assert!(e.contains("max_alt_m") && e.contains("32-bit"), "{e}");
+        }
+        // The yaw rate must also work in deg/s, on both sides.
+        for bad in ["1e-7", "1.7e-5", "3e38"] {
+            let e = error_of(replaced(
+                "max_yaw_rate_rad_s = 1.0",
+                &format!("max_yaw_rate_rad_s = {bad}"),
+            ));
+            assert!(e.contains("deg/s"), "{bad}: {e}");
+        }
+    }
+
+    /// Whatever yaw rate limit is accepted, a clamped CONDITION_YAW carries a
+    /// rate the autopilot takes for a real one.
+    #[test]
+    fn every_accepted_yaw_limit_clamps_to_a_usable_rate() {
+        use crate::policy::{CommandRequest, CommandVerdict, PolicyEngine};
+        for limit in ["1.8e-5", "0.01", "1.0", "5e36"] {
+            let c = replaced(
+                "max_yaw_rate_rad_s = 1.0",
+                &format!("max_yaw_rate_rad_s = {limit}"),
+            )
+            .unwrap();
+            let engine = PolicyEngine::new(c.guard.policy);
+            let yaw = CommandRequest {
+                command: 115,
+                params: [90.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                frame: None,
+            };
+            match engine.evaluate_command(&yaw, 0) {
+                CommandVerdict::Clamped(p, _) => assert!(
+                    p[1].is_finite() && p[1] >= MIN_YAW_RATE_DEG_S,
+                    "limit {limit} clamps to {}",
+                    p[1]
+                ),
+                v => panic!("limit {limit}: {v:?}"),
+            }
+        }
     }
 
     #[test]

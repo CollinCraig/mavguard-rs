@@ -341,9 +341,12 @@ pub fn is_never_passthrough(msgid: u32) -> bool {
 }
 
 /// Telemetry streams the supervisor depends on. A companion may not slow
-/// these below [`PROTECTED_STREAM_MAX_INTERVAL_US`] or switch them off.
+/// these below [`PROTECTED_STREAM_MAX_INTERVAL_US`], or below two messages
+/// per freshness timeout when that is faster, or switch them off.
 pub const PROTECTED_STREAMS: &[u32] = &[0, 32, 33];
-/// Longest interval a companion may request for a protected stream.
+/// Longest interval a companion may ever request for a protected stream. A
+/// short freshness timeout lowers it, see
+/// [`PolicyEngine::with_heartbeat_freshness_ms`].
 pub const PROTECTED_STREAM_MAX_INTERVAL_US: f32 = 500_000.0;
 /// Shortest interval a companion may request for a protected stream. The
 /// autopilot truncates the float to an integer, so anything below 1 arrives
@@ -372,8 +375,10 @@ pub const DEFAULT_PASSTHROUGH: &[u32] = &[
 /// tests the rate, in rad/s or deg/s depending on the version, against
 /// `FLT_EPSILON` (1.2e-7) and falls back to its default slew rate below it.
 /// That is 6.9e-6 deg/s at most. The limit here is far above that, and slower
-/// than one turn in four days, so no real request is affected.
-const MIN_YAW_RATE_DEG_S: f32 = 1e-3;
+/// than one turn in four days, so no real request is affected. The configured
+/// yaw rate limit may not be below it either: a request clamped to such a limit
+/// would turn at the default slew rate.
+pub(crate) const MIN_YAW_RATE_DEG_S: f32 = 1e-3;
 
 /// Name of a MAV_CMD the policy knows about.
 pub fn command_name(id: u16) -> Option<&'static str> {
@@ -478,6 +483,12 @@ pub struct PolicyConfig {
     pub commands: CommandRules,
 }
 
+/// Largest difference in age between a GLOBAL_POSITION_INT and a
+/// LOCAL_POSITION_NED that are used together to locate the EKF origin
+/// relative to home. Whatever the vehicle moves in between ends up as an
+/// error in the origin, so this bounds it: 0.3 m at 3 m/s.
+pub const MAX_POSITION_PAIR_SKEW_MS: u64 = 100;
+
 /// Latest valid global position fix.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalFix {
@@ -491,6 +502,8 @@ pub struct GlobalFix {
     pub alt_amsl_m: f64,
     /// Heading in radians, when the autopilot reports one.
     pub heading_rad: Option<f64>,
+    /// Autopilot time of the observation, milliseconds since its boot.
+    pub boot_ms: u32,
     /// Monotonic receive time, milliseconds.
     pub t_ms: u64,
 }
@@ -504,6 +517,8 @@ pub struct LocalFix {
     pub e: f64,
     /// Down from the EKF origin, meters.
     pub d: f64,
+    /// Autopilot time of the observation, milliseconds since its boot.
+    pub boot_ms: u32,
     /// Monotonic receive time, milliseconds.
     pub t_ms: u64,
 }
@@ -752,7 +767,11 @@ pub struct PolicyEngine {
     cfg: PolicyConfig,
     global: Option<GlobalFix>,
     local: Option<LocalFix>,
+    /// Newest two fixes that describe the same moment.
+    pair: Option<(GlobalFix, LocalFix)>,
     home: Option<Home>,
+    /// Age at which the supervisor stops trusting the vehicle heartbeat.
+    heartbeat_freshness_ms: Option<u64>,
 }
 
 impl PolicyEngine {
@@ -762,8 +781,33 @@ impl PolicyEngine {
             cfg,
             global: None,
             local: None,
+            pair: None,
             home: None,
+            heartbeat_freshness_ms: None,
         }
+    }
+
+    /// Tell the engine how old the vehicle heartbeat may get before the
+    /// supervisor refuses control. The companion may then not slow that
+    /// stream to less than two heartbeats in this time.
+    pub fn with_heartbeat_freshness_ms(mut self, ms: u64) -> Self {
+        self.heartbeat_freshness_ms = Some(ms);
+        self
+    }
+
+    /// Longest interval the companion may request for a protected stream, in
+    /// microseconds: two messages must fit in the time after which the data
+    /// counts as stale, the same rule the configuration applies to the rates
+    /// the guard requests itself.
+    fn max_stream_interval_us(&self, msgid: u32) -> f32 {
+        let freshness_ms = if msgid == 0 {
+            self.heartbeat_freshness_ms
+        } else {
+            Some(self.cfg.limits.telemetry_timeout_ms)
+        };
+        freshness_ms.map_or(PROTECTED_STREAM_MAX_INTERVAL_US, |ms| {
+            (ms as f32 * 500.0).min(PROTECTED_STREAM_MAX_INTERVAL_US)
+        })
     }
 
     /// Active configuration.
@@ -796,6 +840,30 @@ impl PolicyEngine {
             .filter(|l| now_ms.saturating_sub(l.t_ms) <= self.cfg.limits.telemetry_timeout_ms)
     }
 
+    /// The newest global and local fix that were observed together, when both
+    /// are still fresh.
+    fn fresh_pair(&self, now_ms: u64) -> Option<(GlobalFix, LocalFix)> {
+        self.pair.filter(|(g, l)| {
+            now_ms.saturating_sub(g.t_ms.min(l.t_ms)) <= self.cfg.limits.telemetry_timeout_ms
+        })
+    }
+
+    /// Remember the latest two fixes as a pair if they belong together. The
+    /// autopilot's own clock decides, because a delayed link can deliver an
+    /// old fix next to a new one. The receive times must agree as well, so
+    /// that a restarted autopilot, whose clock starts over, cannot match a
+    /// fix from before.
+    fn update_pair(&mut self) {
+        if let (Some(g), Some(l)) = (self.global, self.local) {
+            let observed = g.boot_ms.wrapping_sub(l.boot_ms) as i32;
+            if u64::from(observed.unsigned_abs()) <= MAX_POSITION_PAIR_SKEW_MS
+                && g.t_ms.abs_diff(l.t_ms) <= MAX_POSITION_PAIR_SKEW_MS
+            {
+                self.pair = Some((g, l));
+            }
+        }
+    }
+
     /// Ingest GLOBAL_POSITION_INT from the autopilot. A fix at exactly
     /// (0, 0) or outside the valid coordinate range is what an autopilot
     /// reports before it has a position, and is ignored.
@@ -821,9 +889,11 @@ impl PolicyEngine {
             } else {
                 Some((g.hdg as f64 * 0.01).to_radians())
             },
+            boot_ms: g.time_boot_ms,
             t_ms: now_ms,
         };
         self.global = Some(fix);
+        self.update_pair();
         if self.home.is_none() {
             let home = Self::home_from_fix(&fix, HomeSource::StartupFix);
             self.home = Some(home);
@@ -852,8 +922,10 @@ impl PolicyEngine {
             n: l.x as f64,
             e: l.y as f64,
             d: l.z as f64,
+            boot_ms: l.time_boot_ms,
             t_ms: now_ms,
         });
+        self.update_pair();
     }
 
     /// Ingest HOME_POSITION from the autopilot. This is authoritative and
@@ -957,24 +1029,36 @@ impl PolicyEngine {
             let Some(home) = self.home else {
                 return deny("home_unknown", "home position has not been established");
             };
-            let local = if f == frame::LOCAL_NED {
-                match self.fresh_local(now_ms) {
-                    Some(l) => Some(l),
-                    None => {
+            // A LOCAL_NED target is relative to the EKF origin. Where that is
+            // follows from a global and a local position of the same moment.
+            // Mixing moments would shift the target by however far the
+            // vehicle moved between them, past the ceiling or the fence.
+            let (fix, local) = if f == frame::LOCAL_NED {
+                match self.fresh_pair(now_ms) {
+                    Some((g, l)) => (g, Some(l)),
+                    None if self.fresh_local(now_ms).is_none() => {
                         return deny(
                             "local_position_unavailable",
                             "LOCAL_NED target needs fresh LOCAL_POSITION_NED to relate the EKF origin to home",
                         )
                     }
+                    None => {
+                        return deny(
+                            "position_telemetry_mismatched",
+                            format!(
+                                "LOCAL_NED target needs GLOBAL_POSITION_INT and LOCAL_POSITION_NED observed within {MAX_POSITION_PAIR_SKEW_MS} ms of each other to relate the EKF origin to home"
+                            ),
+                        )
+                    }
                 }
             } else {
-                None
+                (fix, None)
             };
 
             // Altitude above home of the target. For offset frames z is a
             // delta from the current position. For LOCAL_NED z is measured
-            // from the EKF origin, so the current local z is used to cancel
-            // the origin and leave a delta as well.
+            // from the EKF origin, so the local z of the same moment is used
+            // to cancel the origin and leave a delta as well.
             let base = fix.rel_alt_m + local.map_or(0.0, |l| l.d);
             let target_alt = base - sp.z as f64;
             let bounded = target_alt.clamp(lim.min_alt_m, lim.max_alt_m);
@@ -1576,14 +1660,13 @@ impl PolicyEngine {
                     // ArduPilot truncates to whole microseconds, and 0 means
                     // "back to the default rate": 1 Hz for HEARTBEAT, and
                     // possibly off for the position streams.
-                    if !(PROTECTED_STREAM_MIN_INTERVAL_US..=PROTECTED_STREAM_MAX_INTERVAL_US)
-                        .contains(&interval)
-                    {
+                    let max = self.max_stream_interval_us(id as u32);
+                    if !(PROTECTED_STREAM_MIN_INTERVAL_US..=max).contains(&interval) {
                         return d(
                             "protected_stream_interval",
                             format!(
-                                "message {} feeds the supervisor, interval {} us would starve it",
-                                id as u32, interval
+                                "message {} feeds the supervisor, interval {} us would starve it (at most {} us)",
+                                id as u32, interval, max
                             ),
                         );
                     }
@@ -1996,6 +2079,88 @@ pub(crate) mod tests {
         let mut sp = local(POS_ONLY, frame::LOCAL_NED);
         sp.z = -45.0; // 45 m above origin = 25 m above home
         assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
+    fn lpn(boot_ms: u32, x: f32, y: f32, z: f32) -> LocalPositionNed {
+        LocalPositionNed {
+            time_boot_ms: boot_ms,
+            x,
+            y,
+            z,
+            vx: 0.0,
+            vy: 0.0,
+            vz: 0.0,
+        }
+    }
+
+    fn gpi_when(boot_ms: u32, north: f64, alt: f64) -> GlobalPositionInt {
+        GlobalPositionInt {
+            time_boot_ms: boot_ms,
+            ..gpi_at(north, 0.0, alt, 0)
+        }
+    }
+
+    /// The EKF origin is at home and the vehicle descends. The local z of
+    /// -11 m is older than the global altitude of 10 m. Mixed, they put the
+    /// origin 1 m below home and a target 31 m up looks like 30 m.
+    #[test]
+    fn local_ned_target_is_not_judged_against_fixes_of_different_moments() {
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -31.0;
+        for (global_boot, global_rx) in [
+            // Observed 400 ms apart, whatever the link did to them.
+            (5400, 1400),
+            (5400, 1000),
+            // The autopilot clock agrees but they arrived far apart, which
+            // is what a restart looks like.
+            (5000, 1400),
+        ] {
+            let mut e = PolicyEngine::new(test_config());
+            e.on_home_position(&home_msg());
+            e.on_local_position(&lpn(5000, 0.0, 0.0, -11.0), 1000);
+            e.on_global_position(&gpi_when(global_boot, 0.0, 10.0), global_rx);
+            assert_eq!(
+                denied(e.evaluate_local_setpoint(&sp, 1400)),
+                "position_telemetry_mismatched",
+                "global at {global_boot}, received {global_rx}"
+            );
+            // The matching local position settles it: 31 m, clamped to 30.
+            e.on_local_position(&lpn(global_boot, 0.0, 0.0, -10.0), global_rx);
+            let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1400));
+            assert!(near(c[0].requested, 31.0), "{c:?}");
+            assert!(near(m.z as f64, -30.0));
+        }
+    }
+
+    /// Two streams never arrive in the same instant. The last pair that did
+    /// match stays usable until it is stale, and an unmatched newer fix is
+    /// not mixed into it, in altitude or horizontally.
+    #[test]
+    fn local_ned_target_uses_the_last_matching_pair() {
+        let mut e = PolicyEngine::new(test_config());
+        e.on_home_position(&home_msg());
+        // The boot clock wraps between the two fixes of the pair.
+        e.on_local_position(&lpn(u32::MAX - 20, 0.0, 0.0, -11.0), 1000);
+        e.on_global_position(&gpi_when(29, 0.0, 11.0), 1050);
+        // Alone, 300 ms later: 40 m north and 1 m lower.
+        e.on_global_position(&gpi_when(329, 40.0, 10.0), 1350);
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -31.0;
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1400));
+        assert!(near(c[0].requested, 31.0), "{c:?}");
+        assert!(near(m.z as f64, -30.0));
+        // 90 m north of the origin, which is home, inside the 100 m fence.
+        // With the newer global fix it would look like 130 m.
+        sp.z = -20.0;
+        sp.x = 90.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1400), Verdict::Allow);
+        // The pair ages by its older half: 1500 ms after 1000.
+        assert_eq!(e.evaluate_local_setpoint(&sp, 2500), Verdict::Allow);
+        e.on_local_position(&lpn(2000, 0.0, 0.0, -10.0), 2501);
+        assert_eq!(
+            denied(e.evaluate_local_setpoint(&sp, 2501)),
+            "position_telemetry_mismatched"
+        );
     }
 
     #[test]
@@ -2814,6 +2979,38 @@ pub(crate) mod tests {
             e.evaluate_command(&req(512, [242.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 0),
             CommandVerdict::Allow
         );
+    }
+
+    /// The fixed 500 ms bound let the companion slow the heartbeat past a
+    /// shorter freshness timeout, after which every other heartbeat interval
+    /// was spent refusing control.
+    #[test]
+    fn protected_stream_interval_follows_the_freshness_timeouts() {
+        let interval = |e: &PolicyEngine, id: u32, us: f32| {
+            e.evaluate_command(&req(511, [id as f32, us, 0.0, 0.0, 0.0, 0.0, 0.0]), 0)
+        };
+        let mut cfg = test_config();
+        cfg.limits.telemetry_timeout_ms = 300;
+        let e = PolicyEngine::new(cfg).with_heartbeat_freshness_ms(400);
+        for (id, max) in [(0, 200_000.0), (32, 150_000.0), (33, 150_000.0)] {
+            assert_eq!(interval(&e, id, max), CommandVerdict::Allow, "msg {id}");
+            for us in [max + 1.0, 500_000.0] {
+                match interval(&e, id, us) {
+                    CommandVerdict::Deny(deny) => {
+                        assert_eq!(deny.code, "protected_stream_interval", "msg {id}")
+                    }
+                    v => panic!("msg {id} at {us} us: {v:?}"),
+                }
+            }
+        }
+        // Long timeouts do not raise the fixed bound.
+        let mut cfg = test_config();
+        cfg.limits.telemetry_timeout_ms = 60_000;
+        let e = PolicyEngine::new(cfg).with_heartbeat_freshness_ms(60_000);
+        for id in [0, 32, 33] {
+            assert_eq!(interval(&e, id, 500_000.0), CommandVerdict::Allow);
+            assert_ne!(interval(&e, id, 500_001.0), CommandVerdict::Allow);
+        }
     }
 
     // ---- PARAM_SET and passthrough ----------------------------------------
