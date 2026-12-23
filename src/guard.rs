@@ -16,7 +16,7 @@
 //!   message id on the passthrough list.
 
 use crate::audit::{AuditSink, Coalescer, Event, Kind, Origin, Tail};
-use crate::mavlink_v2::{encode, hides_frame, msg_name, Frame, Header, Version, MAX_FRAME_LEN};
+use crate::mavlink_v2::{encode, hides_frame, msg_name, Frame, Header, Version, WireTail};
 use crate::messages::{
     id, mav_result, severity, type_mask, CommandAck, CommandInt, CommandLong, GlobalPositionInt,
     Heartbeat, HomePosition, LocalPositionNed, ParamSet, SetPositionTargetGlobalInt,
@@ -172,7 +172,7 @@ pub struct Guard {
     param_keys_since_ms: u64,
     withheld_heartbeats: Vec<(u8, u8)>,
     /// Last bytes forwarded from companions, for [`hides_frame`].
-    fc_tail: Vec<u8>,
+    fc_tail: WireTail,
     /// When a companion last changed each of [`PROTECTED_STREAMS`].
     protected_interval_ms: [Option<u64>; PROTECTED_STREAMS.len()],
     link_events: usize,
@@ -250,7 +250,7 @@ impl Guard {
             param_keys: Vec::new(),
             param_keys_since_ms: now_ms,
             withheld_heartbeats: Vec::new(),
-            fc_tail: Vec::new(),
+            fc_tail: WireTail::default(),
             protected_interval_ms: [None; PROTECTED_STREAMS.len()],
             link_events: 0,
             link_events_since_ms: now_ms,
@@ -843,11 +843,9 @@ impl Guard {
         self.route_companion_frame(peer, frame, now_ms, out);
         for o in &out[first..] {
             if let Output::ToFc(bytes) = o {
-                self.fc_tail.extend_from_slice(bytes);
+                self.fc_tail.push(bytes);
             }
         }
-        let excess = self.fc_tail.len().saturating_sub(MAX_FRAME_LEN);
-        self.fc_tail.drain(..excess);
     }
 
     /// Rebuild a clamped frame. `None` when that is impossible or when the
@@ -858,7 +856,7 @@ impl Guard {
         known_len: usize,
         write: impl FnOnce(&mut [u8]),
     ) -> Option<Vec<u8>> {
-        reencode(frame, known_len, write).filter(|b| !hides_frame(&self.fc_tail, b))
+        reencode(frame, known_len, write).filter(|b| !hides_frame(self.fc_tail.bytes(), b))
     }
 
     fn route_companion_frame(
@@ -896,7 +894,7 @@ impl Guard {
             );
             return;
         }
-        if hides_frame(&self.fc_tail, &frame.raw) {
+        if hides_frame(self.fc_tail.bytes(), &frame.raw) {
             self.deny_silent(
                 &frame,
                 "embedded_frame",

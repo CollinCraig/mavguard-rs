@@ -30,6 +30,7 @@
 //! replayed: a setpoint that was valid a second ago must not be delivered
 //! after a reconnect.
 
+use crate::mavlink_v2::{straddles_frame, WireTail};
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -251,6 +252,7 @@ pub const URGENT_QUEUE: usize = 64;
 #[derive(Debug)]
 struct Queued {
     order: u64,
+    urgent: bool,
     item: Outbound,
 }
 
@@ -278,6 +280,7 @@ struct LaneOrder {
 #[derive(Debug)]
 pub struct LaneSender {
     tx: mpsc::Sender<Queued>,
+    urgent: bool,
     order: Arc<LaneOrder>,
 }
 
@@ -299,7 +302,11 @@ impl LaneSender {
 
     fn enqueue(&self, room: mpsc::Permit<'_, Queued>, item: Outbound) {
         let mut next = self.order.lock();
-        room.send(Queued { order: *next, item });
+        room.send(Queued {
+            order: *next,
+            urgent: self.urgent,
+            item,
+        });
         *next += 1;
     }
 }
@@ -329,6 +336,18 @@ struct OutQueue {
     /// while the older ones were thrown away. Goes out before `normal`.
     held: Option<Queued>,
     cancelled: watch::Receiver<u64>,
+    /// Set on the flight controller link only.
+    wire: Option<Wire>,
+}
+
+/// What the flight controller link has really sent. The guard checks each
+/// companion frame against the ones it forwarded before, but only the writer
+/// knows which of those a full queue, an urgent frame or a cancellation threw
+/// away, and what therefore ends up next to each other.
+#[derive(Debug, Default)]
+struct Wire {
+    tail: WireTail,
+    refused: u64,
 }
 
 impl OutQueue {
@@ -341,8 +360,9 @@ impl OutQueue {
             next: Mutex::new(0),
             cancelled: cancel_tx,
         });
-        let lane = |tx| LaneSender {
+        let lane = |tx, urgent| LaneSender {
             tx,
+            urgent,
             order: order.clone(),
         };
         let queue = OutQueue {
@@ -350,8 +370,35 @@ impl OutQueue {
             normal,
             held: None,
             cancelled,
+            wire: None,
         };
-        (lane(normal_tx), lane(urgent_tx), queue)
+        (lane(normal_tx, false), lane(urgent_tx, true), queue)
+    }
+
+    /// False when `m` must not be sent because it would complete a frame that
+    /// starts in the bytes sent before it. An urgent frame is always sent.
+    fn may_send(&mut self, m: &Queued) -> bool {
+        let Some(wire) = self.wire.as_mut().filter(|_| !m.urgent) else {
+            return true;
+        };
+        if !straddles_frame(wire.tail.bytes(), &m.item.bytes) {
+            return true;
+        }
+        wire.refused += 1;
+        if wire.refused.is_power_of_two() {
+            crate::log::warn(&format!(
+                "frame not sent, it would complete one hidden in the frames before it, {} so far",
+                wire.refused
+            ));
+        }
+        false
+    }
+
+    /// Remember bytes the link has started to send.
+    fn note_sent(&mut self, bytes: &[u8]) {
+        if let Some(wire) = self.wire.as_mut() {
+            wire.tail.push(bytes);
+        }
     }
 
     /// Next outbound item, urgent lane first. `None` once the daemon has
@@ -479,7 +526,7 @@ pub async fn spawn_link(
     events: EventTx,
     out_queue: usize,
 ) -> io::Result<LinkHandle> {
-    spawn(endpoint, None, link, events, out_queue).await
+    spawn(endpoint, None, link, events, out_queue, None).await
 }
 
 /// Open the flight controller endpoint and start its I/O task.
@@ -496,13 +543,14 @@ pub async fn spawn_fc_link(
     events: EventTx,
     out_queue: usize,
 ) -> io::Result<LinkHandle> {
+    let wire = Some(Wire::default());
     match (endpoint, fc_peer) {
         (Endpoint::UdpBind { .. }, None) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "a udp:// flight controller link needs fc_peer",
         )),
         (Endpoint::UdpBind { .. }, Some(_)) => {
-            spawn(endpoint, fc_peer, link, events, out_queue).await
+            spawn(endpoint, fc_peer, link, events, out_queue, wire).await
         }
         (_, Some(_)) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -512,7 +560,7 @@ pub async fn spawn_fc_link(
             io::ErrorKind::InvalidInput,
             "the flight controller link cannot be a tcp-listen endpoint",
         )),
-        (_, None) => spawn(endpoint, None, link, events, out_queue).await,
+        (_, None) => spawn(endpoint, None, link, events, out_queue, wire).await,
     }
 }
 
@@ -522,8 +570,10 @@ async fn spawn(
     link: LinkId,
     events: EventTx,
     out_queue: usize,
+    wire: Option<Wire>,
 ) -> io::Result<LinkHandle> {
-    let (out_tx, urgent_tx, out_rx) = OutQueue::new(out_queue.max(1), URGENT_QUEUE);
+    let (out_tx, urgent_tx, mut out_rx) = OutQueue::new(out_queue.max(1), URGENT_QUEUE);
+    out_rx.wire = wire;
     let mut local_addr = None;
     match endpoint {
         Endpoint::Serial { path, baud } => {
@@ -613,6 +663,9 @@ where
     let mut cancelled = out_rx.cancelled.clone();
     let write = async {
         while let Some(out) = out_rx.recv_queued().await {
+            if !out_rx.may_send(&out) {
+                continue;
+            }
             let bytes = &out.item.bytes;
             // A stream that takes nothing can hold a frame here for as long
             // as it likes. Until its first byte is accepted the frame can
@@ -623,6 +676,7 @@ where
                 _ = until_cancelled(&mut cancelled, out.order) => continue,
                 n = wr.write(bytes) => n,
             };
+            out_rx.note_sent(bytes);
             let sent = match first {
                 Ok(0) if !bytes.is_empty() => Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => wr.write_all(&bytes[n..]).await,
@@ -958,8 +1012,15 @@ async fn udp_task(
                     return;
                 }
             }
-            m = out_rx.recv() => {
-                let Some(out) = m else { return };
+            m = out_rx.recv_queued() => {
+                let Some(m) = m else { return };
+                if !out_rx.may_send(&m) {
+                    continue;
+                }
+                let out = m.item;
+                if !peers.is_empty() {
+                    out_rx.note_sent(&out.bytes);
+                }
                 // A pinned or fixed link holds at most one peer, so frames
                 // for the flight controller are never fanned out.
                 for (addr, p) in peers.iter() {
@@ -1001,6 +1062,52 @@ mod tests {
         Outbound {
             peer: None,
             bytes: Arc::from(bytes),
+        }
+    }
+
+    /// Two halves of a hidden frame and what the guard saw between them. The
+    /// filler never reaches the wire, so the guard's own check, which knows
+    /// only what it forwarded, cannot see that the halves meet there.
+    #[tokio::test]
+    async fn halves_of_a_hidden_frame_never_meet_on_the_wire() {
+        use crate::mavlink_v2::{encode, Header, Version};
+        let v1 = Header {
+            version: Version::V1,
+            ..Header::v2(0, 255, 190)
+        };
+        let hidden = encode(v1, 11, &[4, 0, 0, 0, 1, 1]).unwrap();
+        let (first, second) = hidden.split_at(7);
+        for fc_link in [true, false] {
+            let (normal_tx, urgent_tx, mut queue) = OutQueue::new(8, URGENT_QUEUE);
+            queue.wire = fc_link.then(Wire::default);
+            let (near, mut far) = tokio::io::duplex(1024);
+            let (etx, _erx) = mpsc::channel(16);
+            tokio::spawn(async move { pump_stream(near, 1, FC_TEST_LINK, &etx, &mut queue).await });
+            normal_tx.send(outbound(first)).await.unwrap();
+            let mut got = vec![0u8; first.len()];
+            timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
+            // The filler is cancelled before the writer gets to run.
+            normal_tx.try_send(outbound(&[0; 280])).unwrap();
+            let order = &urgent_tx.order;
+            order.cancelled.send_replace(*order.lock());
+            normal_tx.try_send(outbound(second)).unwrap();
+            normal_tx.try_send(outbound(b"next")).unwrap();
+            let expected = match fc_link {
+                true => b"next".to_vec(),
+                // Companion links carry telemetry and are not checked.
+                false => [second, b"next"].concat(),
+            };
+            let mut got = vec![0u8; expected.len()];
+            timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
+            assert_eq!(got, expected, "fc link {fc_link}");
+            // A safety frame goes out whatever came before it.
+            normal_tx.send(outbound(first)).await.unwrap();
+            let mut got = vec![0u8; first.len()];
+            timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
+            urgent_tx.send(outbound(second)).await.unwrap();
+            let mut got = vec![0u8; second.len()];
+            timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
+            assert_eq!(got, second);
         }
     }
 

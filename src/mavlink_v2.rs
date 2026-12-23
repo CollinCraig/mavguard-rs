@@ -425,9 +425,51 @@ impl Parser {
     }
 }
 
-/// Candidates with a plausible header that [`hides_frame`] checksums before it
-/// gives up. Ordinary payloads contain none; the bound keeps a crafted one cheap.
+/// Start markers with a plausible header that one payload may contain before
+/// [`hides_frame`] refuses it unseen. Ordinary payloads contain none; the bound
+/// keeps a crafted one cheap to check, here and in the frames that follow it.
 const MAX_HIDDEN_CANDIDATES: usize = 16;
+
+/// A start marker followed by the header of a known message.
+struct HiddenHeader {
+    /// Where the payload ends and the checksum begins.
+    body_end: usize,
+    /// Length of the whole frame.
+    total: usize,
+    crc_extra: u8,
+}
+
+impl HiddenHeader {
+    /// Judge `bytes` the way the MAVLink C parser in the autopilot does, which
+    /// is more tolerant than [`Parser`]: it takes a MAVLink 1 frame of any
+    /// length as long as the checksum matches. What the guard itself would
+    /// refuse to parse can therefore still be a frame to the autopilot.
+    fn read(bytes: &[u8]) -> Option<HiddenHeader> {
+        let (header, id, signed) = match *bytes.first()? {
+            STX_V2 if bytes.len() >= HEADER_LEN_V2 && bytes[2] & !IFLAG_SIGNED == 0 => (
+                HEADER_LEN_V2,
+                u32::from_le_bytes([bytes[7], bytes[8], bytes[9], 0]),
+                bytes[2] & IFLAG_SIGNED != 0,
+            ),
+            STX_V1 if bytes.len() >= HEADER_LEN_V1 => (HEADER_LEN_V1, bytes[5] as u32, false),
+            _ => return None,
+        };
+        let body_end = header + bytes[1] as usize;
+        Some(HiddenHeader {
+            body_end,
+            total: body_end + CRC_LEN + if signed { SIGNATURE_LEN } else { 0 },
+            crc_extra: msg_info(id)?.crc_extra,
+        })
+    }
+
+    /// True when the frame is complete in `bytes` and its checksum matches.
+    fn is_frame(&self, bytes: &[u8]) -> bool {
+        let end = self.body_end;
+        bytes.len() >= self.total
+            && bytes[end..end + CRC_LEN]
+                == frame_checksum(&bytes[1..end], self.crc_extra).to_le_bytes()
+    }
+}
 
 /// True when sending `raw` right after `tail` would put a second valid frame on
 /// the wire: one that starts inside `raw`, or inside `tail` and ends in `raw`.
@@ -436,30 +478,50 @@ const MAX_HIDDEN_CANDIDATES: usize = 16;
 /// start marker in the middle of a frame. If the payload there holds a complete
 /// frame, the receiver acts on it although no policy ever saw it.
 pub fn hides_frame(tail: &[u8], raw: &[u8]) -> bool {
-    let bytes = [tail, raw].concat();
-    let mut checked = 0;
-    for start in 0..bytes.len() {
-        if start == tail.len() {
+    let mut candidates = 0;
+    for start in 1..raw.len() {
+        let Some(header) = HiddenHeader::read(&raw[start..]) else {
             continue;
-        }
-        let outcome = match bytes[start] {
-            STX_V2 => Parser::try_v2(&bytes[start..]),
-            STX_V1 => Parser::try_v1(&bytes[start..]),
-            _ => continue,
         };
-        match outcome {
-            // Frames that end within `tail` were judged when they were sent.
-            Candidate::Frame(f) if f.verified && start + f.raw.len() > tail.len() => return true,
-            Candidate::Reject { crc_error: true } => {
-                checked += 1;
-                if checked > MAX_HIDDEN_CANDIDATES {
-                    return true;
-                }
-            }
-            _ => {}
+        // A frame that is still incomplete costs a checksum once later frames
+        // complete it. It is charged to the frame that carries it and never to
+        // those, or one frame could get everything sent after it refused.
+        candidates += 1;
+        if candidates > MAX_HIDDEN_CANDIDATES || header.is_frame(&raw[start..]) {
+            return true;
         }
     }
-    false
+    straddles_frame(tail, raw)
+}
+
+/// The second half of [`hides_frame`]: true when a valid frame starts inside
+/// `tail` and ends in `raw`.
+pub fn straddles_frame(tail: &[u8], raw: &[u8]) -> bool {
+    let bytes = [tail, raw].concat();
+    (0..tail.len()).any(|start| {
+        // What ends within `tail` was judged when it was sent.
+        HiddenHeader::read(&bytes[start..])
+            .is_some_and(|h| start + h.total > tail.len() && h.is_frame(&bytes[start..]))
+    })
+}
+
+/// The last bytes put on a link, as many as a frame hidden across several of
+/// them can reach back.
+#[derive(Debug, Clone, Default)]
+pub struct WireTail(Vec<u8>);
+
+impl WireTail {
+    /// Add bytes that were sent.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.0.extend_from_slice(bytes);
+        let excess = self.0.len().saturating_sub(MAX_FRAME_LEN);
+        self.0.drain(..excess);
+    }
+
+    /// The bytes, oldest first.
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
+    }
 }
 
 enum Candidate {
@@ -472,6 +534,62 @@ enum Candidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A MAVLink 1 frame with a payload length of our choosing.
+    fn v1_any_length(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut f = vec![STX_V1, payload.len() as u8, 0, 255, 190, id];
+        f.extend_from_slice(payload);
+        let crc = frame_checksum(&f[1..], msg_info(id as u32).unwrap().crc_extra);
+        f.extend_from_slice(&crc.to_le_bytes());
+        f
+    }
+
+    /// [`Parser`] takes a MAVLink 1 frame of the exact length only. The C
+    /// parser takes any, so a hidden frame must be found at any length.
+    #[test]
+    fn hidden_mavlink1_frames_are_found_whatever_their_length() {
+        // SET_MODE to GUIDED: exact, cut short, and too long.
+        for payload in [
+            &[4, 0, 0, 0, 1, 1][..],
+            &[4, 0, 0, 0, 1],
+            &[4, 0, 0, 0, 1, 1, 0, 0],
+        ] {
+            let hidden = v1_any_length(11, payload);
+            let mut p = vec![1u8; 14];
+            p.extend_from_slice(&hidden);
+            p.push(1);
+            let carrier = encode(Header::v2(0, 1, 191), 4, &p).unwrap();
+            assert!(hides_frame(&[], &carrier), "{} bytes", payload.len());
+            // Split over two carriers at every byte.
+            for cut in 1..hidden.len() {
+                let (a, b) = hidden.split_at(cut);
+                assert!(!hides_frame(a, &[0; 12]));
+                assert!(hides_frame(a, b), "{} bytes at {cut}", payload.len());
+                assert!(straddles_frame(a, b));
+            }
+        }
+    }
+
+    /// Many unfinished headers in one frame must not get every frame after it
+    /// refused, whoever sends that. The frame that carries them is refused.
+    #[test]
+    fn unfinished_headers_are_charged_to_the_frame_that_carries_them() {
+        let carrier = |n: usize| {
+            let mut p = [STX_V1, 250, 0, 1, 1, 0].repeat(n);
+            p.push(1);
+            encode(Header::v2(0, 1, 191), 233, &p).unwrap()
+        };
+        assert!(hides_frame(&[], &carrier(MAX_HIDDEN_CANDIDATES + 1)));
+        let accepted = carrier(MAX_HIDDEN_CANDIDATES);
+        assert!(!hides_frame(&[], &accepted));
+        let mut tail = WireTail::default();
+        tail.push(&accepted);
+        for seq in 0..100 {
+            let next = encode(Header::v2(seq, 1, 191), 0, &[0, 0, 0, 0, 18, 8, 0, 4, 3]).unwrap();
+            assert!(!hides_frame(tail.bytes(), &next), "frame {seq}");
+            tail.push(&next);
+        }
+    }
 
     /// Decode a hex string produced by the pymavlink reference implementation.
     pub(crate) fn hex(s: &str) -> Vec<u8> {
