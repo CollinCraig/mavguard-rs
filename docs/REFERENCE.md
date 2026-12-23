@@ -367,8 +367,10 @@ it heartbeats again.
 The guard follows the autopilot's `HEARTBEAT`, accepted only from the
 configured `vehicle_sysid` and `vehicle_compid`. A heartbeat without
 `MAV_MODE_FLAG_CUSTOM_MODE_ENABLED` in `base_mode` does not say which mode the
-vehicle is in, so it is ignored, and control goes stale if no other arrives.
-The moment that heartbeat
+vehicle is in, so it does not refresh the vehicle state, and control goes stale
+if no other arrives. Its arming bit still counts: a disarm seen there cancels
+whatever is queued for the autopilot, and after any change of it control is
+refused until a heartbeat states the mode. The moment a heartbeat
 shows a mode other than GUIDED, the guard enters `YIELDED_TO_PILOT`, writes
 `PILOT_OVERRIDE`, drops every companion setpoint and answers every control
 command with `MAV_RESULT_DENIED`, including `DO_SET_MODE` back to GUIDED. A

@@ -175,6 +175,9 @@ struct Vehicle {
     mode: u32,
     armed: bool,
     last_hb_ms: u64,
+    /// False once a heartbeat without a mode has changed `armed`: the mode is
+    /// then from before that change and allows nothing.
+    mode_current: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -306,6 +309,7 @@ impl Supervisor {
                 } else if self
                     .vehicle_age_ms(now_ms)
                     .is_none_or(|age| age > self.cfg.vehicle_state_timeout_ms)
+                    || self.vehicle.is_some_and(|v| !v.mode_current)
                 {
                     Err("vehicle_state_stale")
                 } else if self.backlog_since_ms.is_some() {
@@ -358,8 +362,8 @@ impl Supervisor {
     /// used. Heartbeats of ground stations, gimbals or companions that the
     /// autopilot routes onto this link can therefore not spoof vehicle state.
     /// A heartbeat without `MAV_MODE_FLAG_CUSTOM_MODE_ENABLED` does not say
-    /// which mode the vehicle is in and is ignored like a missing one, so the
-    /// state it would have refreshed goes stale.
+    /// which mode the vehicle is in, so it refreshes nothing and the state goes
+    /// stale. Its arming bit still counts: a disarm cancels pending commands.
     ///
     /// A heartbeat that ends a silence longer than the vehicle heartbeat
     /// timeout is a recovery, whether or not [`Supervisor::tick`] ran during
@@ -396,17 +400,19 @@ impl Supervisor {
             return actions;
         }
         self.set_vehicle_backlog(superseded, now_ms);
-        let Some(mode) = hb.flight_mode() else {
-            return actions;
-        };
         // The previous heartbeat is judged against this heartbeat's own
         // arrival time, not against whatever the last tick concluded.
         self.expire_vehicle(now_ms, &mut actions);
+        let Some(mode) = hb.flight_mode() else {
+            self.on_arming_bit(hb.armed(), &mut actions);
+            return actions;
+        };
         let prev = self.vehicle;
         let now = Vehicle {
             mode,
             armed: hb.armed(),
             last_hb_ms: now_ms,
+            mode_current: true,
         };
         self.vehicle = Some(now);
         let guided = now.mode == self.cfg.guided_mode;
@@ -418,37 +424,7 @@ impl Supervisor {
             actions.push(Action::CancelPending);
         }
 
-        match prev {
-            // After expire_vehicle, a state other than AwaitingVehicle means
-            // the previous heartbeat was within the timeout of this one.
-            Some(p) if self.state != State::AwaitingVehicle => {
-                if p.armed != now.armed {
-                    actions.push(Action::Report(if now.armed {
-                        Event::Armed
-                    } else {
-                        Event::Disarmed
-                    }));
-                }
-            }
-            // Seen again after a heartbeat gap. A vehicle that was armed
-            // before the gap and still is did not arm now. One that armed
-            // during the gap did so at a moment and place nobody saw.
-            Some(p) => {
-                if p.armed != now.armed {
-                    actions.push(Action::Report(if now.armed {
-                        Event::ArmedUnobserved
-                    } else {
-                        Event::Disarmed
-                    }));
-                }
-            }
-            // First heartbeat: the vehicle was already armed.
-            None => {
-                if now.armed {
-                    actions.push(Action::Report(Event::ArmedUnobserved));
-                }
-            }
-        }
+        self.report_arming(prev.map(|p| p.armed), now.armed, &mut actions);
 
         match self.state {
             State::AwaitingVehicle => {
@@ -505,6 +481,40 @@ impl Supervisor {
         actions
     }
 
+    /// Take the arming bit from a heartbeat that does not state a mode. The
+    /// mode and its age stay as they are, and count for nothing after a change
+    /// until a heartbeat with a mode arrives.
+    fn on_arming_bit(&mut self, armed: bool, actions: &mut Vec<Action>) {
+        let Some(v) = self.vehicle.as_mut().filter(|v| v.armed != armed) else {
+            return;
+        };
+        v.armed = armed;
+        v.mode_current = false;
+        if !armed {
+            actions.push(Action::CancelPending);
+        }
+        self.report_arming(Some(!armed), armed, actions);
+    }
+
+    /// Report a change of the arming state since the previous heartbeat. Call
+    /// it after [`Supervisor::expire_vehicle`]: a state other than
+    /// AwaitingVehicle then means that heartbeat was within the timeout.
+    fn report_arming(&self, before: Option<bool>, armed: bool, actions: &mut Vec<Action>) {
+        // Not armed is what a vehicle never heard from counts as.
+        if before.unwrap_or(false) == armed {
+            return;
+        }
+        actions.push(Action::Report(if !armed {
+            Event::Disarmed
+        } else if before.is_some() && self.state != State::AwaitingVehicle {
+            Event::Armed
+        } else {
+            // The first heartbeat, or the first after a gap: it armed at a
+            // moment and place nobody saw.
+            Event::ArmedUnobserved
+        }));
+    }
+
     /// Advance time. Call this at least every few tens of milliseconds.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Action> {
         let mut actions = Vec::new();
@@ -554,6 +564,7 @@ impl Supervisor {
     /// the mode it reports, and nothing newer is waiting.
     fn vehicle_fresh(&self, now_ms: u64) -> bool {
         self.backlog_since_ms.is_none()
+            && self.vehicle.is_some_and(|v| v.mode_current)
             && self
                 .vehicle_age_ms(now_ms)
                 .is_some_and(|age| age <= self.cfg.vehicle_state_timeout_ms)
@@ -1962,6 +1973,52 @@ pub(crate) mod tests {
         assert_eq!(s.gate_control(701), Err("companion_deadline_missed"));
         assert!(has_trip(&s.tick(702)));
         assert_eq!(s.gate_control(702), Err("watchdog_tripped"));
+    }
+
+    /// The arming bit is valid without a mode. A disarm voids what is queued,
+    /// but such a heartbeat gives no authority and lifts no trip.
+    #[test]
+    fn disarm_without_the_custom_mode_flag_cancels_pending_commands() {
+        let unflagged = |armed: bool| Heartbeat {
+            base_mode: if armed { 0x80 } else { 0 },
+            ..hb(0, armed)
+        };
+        for tripped in [false, true] {
+            let mut s = flying(0);
+            if tripped {
+                assert!(has_trip(&s.on_vehicle_heartbeat(1, 1, &hb(4, true), 501)));
+            }
+            let a = s.on_vehicle_heartbeat(1, 1, &unflagged(false), 510);
+            assert_eq!(
+                a,
+                vec![Action::CancelPending, Action::Report(Event::Disarmed)],
+                "tripped {tripped}"
+            );
+            // Once per disarm.
+            assert!(s
+                .on_vehicle_heartbeat(1, 1, &unflagged(false), 520)
+                .is_empty());
+            // A companion that is back changes nothing while the mode is old.
+            assert!(s.on_companion_heartbeat(255, 190, 530).is_empty());
+            assert!(s.tick(540).is_empty());
+            assert!(s.gate_control(540).is_err());
+            assert_eq!(s.state() == State::WatchdogTripped, tripped);
+            // A heartbeat with a mode settles it.
+            s.on_vehicle_heartbeat(1, 1, &hb(4, false), 550);
+            assert_eq!(s.gate_control(550), Ok(()), "tripped {tripped}");
+        }
+
+        // Armed again without a mode: the watchdog still stops the vehicle, on
+        // the setpoint alone because the mode is old.
+        let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &unflagged(false), 100);
+        let a = s.on_vehicle_heartbeat(1, 1, &unflagged(true), 200);
+        assert_eq!(a, vec![Action::Report(Event::Armed)]);
+        let a = s.tick(501);
+        assert!(
+            a.contains(&Action::SendZeroVelocity) && !sends_mode(&a),
+            "{a:?}"
+        );
     }
 
     /// `custom_mode` means nothing without MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,

@@ -216,6 +216,24 @@ fn rr1_pilot_takeover_cancels_a_queued_fallback() {
     assert_eq!(r.control(), 0);
 }
 
+/// The same when the heartbeat that shows the disarm states no mode. Its
+/// arming bit is valid all the same.
+#[test]
+fn rr1_disarm_without_a_mode_cancels_a_queued_fallback() {
+    let mut r = Rig::flying("");
+    r.vehicle(GUIDED, true, 1000);
+    assert_eq!(r.modes(), [LOITER], "control: the fallback is queued");
+    let hb = Heartbeat {
+        base_mode: 0,
+        ..Heartbeat::decode(
+            &frame((1, 1), id::HEARTBEAT, &vehicle_heartbeat(GUIDED, false)).payload_padded(),
+        )
+    };
+    r.fc(id::HEARTBEAT, &hb.encode(), 1010);
+    assert!(r.modes().is_empty(), "{:?}", r.modes());
+    assert!(r.out.iter().any(|o| matches!(o, Output::CancelToFc)));
+}
+
 /// RR-2: with retries faster than the autopilot's heartbeat, each retry made
 /// the attempt before it impossible to judge, and LAND never came.
 #[test]
