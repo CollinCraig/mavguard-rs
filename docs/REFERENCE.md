@@ -618,7 +618,7 @@ mavguard does not authenticate clients.
 | `max_horiz_speed_mps` | required | Horizontal speed limit |
 | `max_climb_rate_mps` | required | Climb rate limit |
 | `max_descent_rate_mps` | required | Descent rate limit |
-| `max_yaw_rate_rad_s` | required | Yaw rate limit, at least 1e-5 deg/s (1.75e-7 rad/s). ArduCopter takes a slower rate for 0 |
+| `max_yaw_rate_rad_s` | required | Yaw rate limit, at least 1e-3 deg/s (about 1.745e-5 rad/s), well above the rates ArduCopter takes for 0 |
 | `require_valid_telemetry` | true | Refuse motion without a fresh position |
 | `telemetry_timeout_ms` | 1500 | Age at which telemetry is stale, 100 to 10000 |
 | `allow_absolute_alt_frames` | false | Accept AMSL frames, converted through home altitude |
@@ -692,7 +692,7 @@ One JSON object per line in `mavguard-audit.jsonl`, rotated to
 
 | Field | Meaning |
 | --- | --- |
-| `seq` | Monotonic sequence number, continued across restarts. A gap means records were lost after they were numbered. A record that could not be queued or written gets no number and leaves no gap, see below |
+| `seq` | Monotonic sequence number, continued across restarts. A number is used up when the writer takes a record, so one whose write fails leaves a gap. A record refused because the queue to the writer is full never gets a number and leaves no gap: the loss is counted in an `audit_events_dropped` record instead |
 | `ts` | UTC wall clock, RFC 3339, milliseconds |
 | `mono_ms` | Milliseconds since the daemon started, unaffected by clock steps |
 | `event` | `ALLOWED`, `CLAMPED`, `DENIED`, `WATCHDOG_TRIP`, `PILOT_OVERRIDE`, `SYSTEM` |
@@ -713,11 +713,14 @@ Forwarded control commands get their own record up to 16 times per window, then
 fold per command. Companion connects, disconnects, refused datagrams and
 rate-limit reports are written in full up to 8 per window together and folded
 per reason after that, so a client that reconnects in a loop is bounded too.
-Their window is at least one second, also with `coalesce_window_ms = 0`.
-A denial storm therefore costs a bounded number of records per second
-instead of one storage sync per frame, and cannot push watchdog and override
-records out of the ring. Every denied command is still answered with its own
-`COMMAND_ACK`, and every recorded `PARAM_SET` denial with a `STATUSTEXT`.
+With folding on, a denial storm therefore costs a bounded number of records per
+second instead of one storage sync per frame, and cannot push watchdog and
+override records out of the ring. `coalesce_window_ms = 0` turns the folding of
+decisions off: every denied, clamped or allowed frame then gets its own record,
+and a storm of them can fill the ring. Only the companion link records stay
+bounded, because their window is always at least one second. Every denied
+command is still answered with its own `COMMAND_ACK`, and every recorded
+`PARAM_SET` denial with a `STATUSTEXT`.
 When such a burst ends, the count still pending is written as a summary
 record marked `"coalesced_tail": true`. The sum of `1 + suppressed` over the
 records of an event class therefore equals the number of decisions made,
