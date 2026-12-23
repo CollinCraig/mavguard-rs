@@ -659,8 +659,9 @@ impl Supervisor {
                         });
                         self.fire(now_ms, attempt, refusals, true, actions);
                     }
-                } else if !stale {
-                    // Disarmed on the ground without ever leaving guided.
+                } else if !stale && self.vehicle_fresh(now_ms) {
+                    // Disarmed on the ground without ever leaving guided. An
+                    // old heartbeat does not count: it may have armed since.
                     self.restore("vehicle_disarmed_and_companion_recovered", actions);
                 }
             }
@@ -1485,8 +1486,9 @@ pub(crate) mod tests {
         s.on_vehicle_heartbeat(1, 1, &hb(4, false), 900);
         assert_eq!(s.state(), State::WatchdogTripped);
         s.on_vehicle_heartbeat(1, 1, &hb(4, false), 4500);
-        assert!(s.tick(5000).is_empty(), "no retries while disarmed");
-        let a = s.on_companion_heartbeat(255, 190, 5100);
+        assert!(s.tick(4900).is_empty(), "no retries while disarmed");
+        // 500 ms old: the last moment at which the heartbeat still counts.
+        let a = s.on_companion_heartbeat(255, 190, 5000);
         assert_eq!(
             events(&a),
             vec![&Event::ControlRestored {
@@ -1494,6 +1496,31 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(s.state(), State::Active);
+    }
+
+    /// A disarmed heartbeat past the freshness limit proves nothing: the
+    /// vehicle may have armed since. It must not clear the trip, or the next
+    /// armed guided heartbeat gives control without a confirmed mode exit.
+    #[test]
+    fn stale_disarmed_heartbeat_does_not_clear_the_trip() {
+        let mut s = flying(0);
+        s.tick(501);
+        assert_eq!(s.state(), State::WatchdogTripped);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, false), 900);
+        // The companion is back, but the disarmed heartbeat is 600 ms old.
+        assert!(s.on_companion_heartbeat(255, 190, 1500).is_empty());
+        assert!(s.tick(1501).is_empty());
+        assert_eq!(s.state(), State::WatchdogTripped);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1600);
+        assert_eq!(s.gate_control(1600), Err("watchdog_tripped"));
+
+        // A fresh disarmed heartbeat with the companion alive does clear it.
+        s.on_companion_heartbeat(255, 190, 1900);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, false), 2000);
+        assert!(events(&a).contains(&&Event::ControlRestored {
+            reason: "vehicle_disarmed_and_companion_recovered"
+        }));
+        assert_eq!(s.gate_control(2000), Ok(()));
     }
 
     #[test]
