@@ -55,9 +55,6 @@ pub const LINK_BUDGET_BYTES: usize = 128 * 1024;
 pub const PEER_RESERVE_BYTES: usize = 4 * 1024;
 /// Shortest interval between two rate-limit audit records for one peer.
 const RATE_LIMIT_REPORT_MS: u64 = 1000;
-/// Companion connect and disconnect records written per second. A client that
-/// reconnects in a loop must not push watchdog records out of the audit ring.
-const PEER_RECORDS_PER_S: u32 = 8;
 
 /// Bytes counted in the current budget window.
 #[derive(Debug, Clone, Copy, Default)]
@@ -133,8 +130,6 @@ pub struct Daemon {
     budgets: HashMap<PeerId, PeerBudget>,
     link_windows: Vec<Window>,
     companion_rate_limited: u64,
-    peer_records: (u64, u32),
-    peer_records_suppressed: u64,
     fc_tx_dropped: u64,
     fc_urgent_dropped: u64,
     companion_tx_dropped: u64,
@@ -192,8 +187,6 @@ impl Daemon {
             budgets: HashMap::new(),
             link_windows,
             companion_rate_limited: 0,
-            peer_records: (0, 0),
-            peer_records_suppressed: 0,
             fc_tx_dropped: 0,
             fc_urgent_dropped: 0,
             companion_tx_dropped: 0,
@@ -295,7 +288,6 @@ impl Daemon {
                 "fc_refused_datagrams": self.fc_refused,
                 "fc_foreign_peer_events": self.fc_foreign_dropped,
                 "companion_rate_limited_bytes": self.companion_rate_limited,
-                "peer_records_suppressed": self.peer_records_suppressed,
                 "fc_tx_dropped": self.fc_tx_dropped,
                 "fc_urgent_dropped": self.fc_urgent_dropped,
                 "companion_tx_dropped": self.companion_tx_dropped,
@@ -310,26 +302,6 @@ impl Daemon {
     fn note_fc_backlog(&mut self, now: u64) {
         let pending = !self.fc_events.is_empty();
         self.guard.set_fc_backlog(pending, now);
-    }
-
-    /// Record a companion connect or disconnect, at most
-    /// [`PEER_RECORDS_PER_S`] per second. The next record carries the number
-    /// left out.
-    fn peer_event(&mut self, now: u64, reason: &str, mut detail: serde_json::Value) {
-        let second = now / 1000;
-        if self.peer_records.0 != second {
-            self.peer_records = (second, 0);
-        }
-        if self.peer_records.1 >= PEER_RECORDS_PER_S {
-            self.peer_records_suppressed += 1;
-            return;
-        }
-        self.peer_records.1 += 1;
-        if self.peer_records_suppressed > 0 {
-            detail["peer_records_suppressed"] = json!(self.peer_records_suppressed);
-            self.peer_records_suppressed = 0;
-        }
-        self.guard.system_event(now, reason, detail);
     }
 
     fn on_link_event(&mut self, link: LinkId, ev: LinkEvent, out: &mut Vec<Output>) {
@@ -398,7 +370,7 @@ impl Daemon {
                 self.peer_link.insert(peer, link);
                 self.budgets.insert(peer, PeerBudget::new(now));
                 crate::log::info(&format!("companion connected: {desc} (peer {peer})"));
-                self.peer_event(
+                self.guard.companion_link_event(
                     now,
                     "companion_connected",
                     json!({"peer": peer, "endpoint": desc}),
@@ -425,7 +397,7 @@ impl Daemon {
                         crate::log::warn(&format!(
                             "companion peer {peer} is over its byte budget, {dropped} bytes dropped unparsed so far"
                         ));
-                        self.guard.system_event(
+                        self.guard.companion_link_event(
                             now,
                             "companion_rate_limited",
                             json!({
@@ -449,7 +421,7 @@ impl Daemon {
                 }
             }
             LinkEvent::Refused { from, total } => {
-                self.guard.system_event(
+                self.guard.companion_link_event(
                     now,
                     "companion_datagram_refused",
                     json!({"link": link, "from": from, "total": total}),
@@ -460,7 +432,7 @@ impl Daemon {
                 let rate_limited = self.budgets.remove(&peer).map(|b| b.dropped);
                 self.peer_link.remove(&peer);
                 crate::log::info(&format!("companion disconnected: peer {peer}: {reason}"));
-                self.peer_event(
+                self.guard.companion_link_event(
                     now,
                     "companion_disconnected",
                     json!({

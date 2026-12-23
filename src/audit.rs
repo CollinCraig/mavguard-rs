@@ -989,6 +989,34 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The active file going away (an operator's cleanup, log rotation, or a
+    /// rotation that failed halfway) used to end the log for good: every
+    /// later record failed, and each attempt deleted one more old file.
+    #[test]
+    fn missing_active_file_costs_no_history_and_the_log_goes_on() {
+        let dir = scratch_dir("missing-active");
+        let mut w = RingWriter::open(cfg(&dir, 4096, 4)).unwrap();
+        while !RingWriter::rotated_path(&dir, 3).exists() {
+            w.append(&ev(Kind::System, "old")).unwrap();
+        }
+        let history: Vec<_> = (1..4)
+            .map(|n| fs::read(RingWriter::rotated_path(&dir, n)).unwrap())
+            .collect();
+        let active = RingWriter::active_path(&dir);
+        fs::rename(&active, dir.join("taken-away")).unwrap();
+        while !active.exists() {
+            w.append(&ev(Kind::System, "new")).unwrap();
+        }
+        let last = w.append(&ev(Kind::WatchdogTrip, "trip")).unwrap();
+        let lines = read_lines(&active);
+        assert_eq!(lines.last().unwrap()["seq"], last);
+        for (n, before) in (1..4).zip(&history) {
+            let now = fs::read(RingWriter::rotated_path(&dir, n)).unwrap();
+            assert_eq!(&now, before, "rotated file {n}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn single_file_ring_truncates_in_place() {
         let dir = scratch_dir("single");

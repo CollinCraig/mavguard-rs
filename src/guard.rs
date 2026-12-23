@@ -168,6 +168,8 @@ pub struct Guard {
     fc_tail: Vec<u8>,
     /// When a companion last changed each of [`PROTECTED_STREAMS`].
     protected_interval_ms: [Option<u64>; PROTECTED_STREAMS.len()],
+    link_events: usize,
+    link_events_since_ms: u64,
 }
 
 const STREAM_REFRESH_MS: u64 = 10_000;
@@ -206,6 +208,12 @@ const WITHHELD_HEARTBEAT_IDENTITIES: usize = 16;
 /// same protected stream. ArduPilot restarts the interval on every request, so
 /// a request repeated faster than the stream itself stops it for good.
 const PROTECTED_INTERVAL_SPACING_MS: u64 = 5_000;
+/// Companion link events that get their own audit record within one
+/// coalescing window. Later ones are folded per reason and counted. This
+/// bounds what a client that connects and disconnects in a loop can cost.
+const LINK_EVENTS_PER_WINDOW: usize = 8;
+/// Coalescer class for companion link events over that budget.
+const CLASS_LINK_EVENT: u32 = u32::MAX - 3;
 
 impl Guard {
     /// Create the core. `now_ms` is the monotonic start time.
@@ -236,6 +244,8 @@ impl Guard {
             withheld_heartbeats: Vec::new(),
             fc_tail: Vec::new(),
             protected_interval_ms: [None; PROTECTED_STREAMS.len()],
+            link_events: 0,
+            link_events_since_ms: now_ms,
         }
     }
 
@@ -261,6 +271,38 @@ impl Guard {
             ev.detail = map;
         }
         self.audit.record(ev);
+    }
+
+    /// Record a SYSTEM event that a companion can cause at will by opening,
+    /// closing or flooding connections. Up to [`LINK_EVENTS_PER_WINDOW`] per
+    /// window are recorded in full, the rest are folded per reason. System
+    /// records are synced one by one, so an unbounded stream of them would
+    /// push watchdog and override records out of the audit queue and ring.
+    pub fn companion_link_event(&mut self, now_ms: u64, reason: &'static str, detail: Value) {
+        if now_ms.saturating_sub(self.link_events_since_ms) >= self.cfg.coalesce_window_ms {
+            self.link_events = 0;
+            self.link_events_since_ms = now_ms;
+        }
+        if self.link_events < LINK_EVENTS_PER_WINDOW {
+            self.link_events += 1;
+            self.system_event(now_ms, reason, detail);
+            return;
+        }
+        if let Some(n) = self.coalescer.admit_from(
+            Kind::System,
+            CLASS_LINK_EVENT,
+            reason,
+            now_ms,
+            Origin::default(),
+        ) {
+            let mut ev = Event::new(Kind::System, now_ms, reason)
+                .with_state(self.state().as_str())
+                .with_suppressed(n);
+            if let Value::Object(map) = detail {
+                ev.detail = map;
+            }
+            self.audit.record(ev);
+        }
     }
 
     // ---- frame builders ---------------------------------------------------
@@ -3254,6 +3296,33 @@ pub(crate) mod tests {
                 .sum();
             assert_eq!(n, 1000, "command {command}");
         }
+    }
+
+    /// A client that reconnects in a loop used to add two records per
+    /// connection, each with its own storage sync.
+    #[test]
+    fn companion_connection_churn_is_coalesced() {
+        let mut r = Rig::shipped();
+        let before = r.sink.events().len();
+        for i in 0..10_000u64 {
+            let now = i / 10;
+            for reason in ["companion_connected", "companion_disconnected"] {
+                r.guard
+                    .companion_link_event(now, reason, json!({"peer": i}));
+            }
+        }
+        r.guard.flush_audit(1_000);
+        let events = r.sink.events().split_off(before);
+        assert!(
+            events.len() <= LINK_EVENTS_PER_WINDOW + 4,
+            "{}",
+            events.len()
+        );
+        let total: u32 = events.iter().map(|e| 1 + e.suppressed.unwrap_or(0)).sum();
+        assert_eq!(total, 20_000, "every event is accounted for");
+        // Normal connects keep their details.
+        assert_eq!(events[0].reason, "companion_connected");
+        assert_eq!(events[0].detail["peer"], 0);
     }
 
     #[test]
