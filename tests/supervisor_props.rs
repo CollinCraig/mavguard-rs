@@ -651,6 +651,92 @@ proptest! {
         }
     }
 
+    /// Telemetry that waits in the queue, in any order with everything else.
+    /// While it waits no authority is given and no mode command goes out, and
+    /// a companion silence past the deadline is acted on in the end, whether
+    /// or not the companion came back while the queue was busy.
+    #[test]
+    fn queued_telemetry_never_grants_control_and_hides_no_missed_deadline(
+        ops in prop::collection::vec(
+            prop_oneof![
+                // Mode, armed, and whether more is queued behind it.
+                5 => (prop_oneof![3 => Just(4u32), 1 => pilot_mode()],
+                      prop::bool::weighted(0.8), any::<bool>())
+                    .prop_map(|(m, a, q)| (0u8, m, a, q)),
+                3 => Just((1u8, 0u32, false, false)),
+                5 => (1u32..=60).prop_map(|n| (2u8, n, false, false)),
+                2 => any::<bool>().prop_map(|q| (3u8, 0, false, q)),
+            ],
+            1..200,
+        )
+    ) {
+        let cfg = shipped().supervisor;
+        let (guided, timeout) = (cfg.guided_mode, cfg.companion_heartbeat_timeout_ms);
+        let mut s = Supervisor::new(cfg, 0);
+        let (mut now, mut heard, mut queued) = (0u64, 0u64, false);
+        let mut view: Option<(u32, bool)> = None;
+        // Whether the current silence had its stop, and whether the companion
+        // came back from a silence that did not.
+        let (mut stopped, mut missed) = (false, false);
+        for (kind, n, armed, q) in ops {
+            let before = s.state();
+            let flying_guided = view == Some((guided, true));
+            let actions = match kind {
+                0 => {
+                    let hb = Heartbeat::decode(
+                        &frame(VEHICLE, id::HEARTBEAT, &vehicle_heartbeat(n, armed))
+                            .payload_padded(),
+                    );
+                    queued = q;
+                    view = Some((n, armed));
+                    if n != guided {
+                        stopped = false;
+                    }
+                    if !q && (n != guided || !armed) {
+                        missed = false;
+                    }
+                    s.on_vehicle_heartbeat_queued(VEHICLE.0, VEHICLE.1, &hb, now, q)
+                }
+                1 => {
+                    missed |= flying_guided && !stopped && now - heard > timeout;
+                    heard = now;
+                    s.on_companion_heartbeat(COMPANION.0, COMPANION.1, now)
+                }
+                2 => {
+                    now += u64::from(n) * TICK_MS;
+                    s.tick(now)
+                }
+                _ => {
+                    queued = q;
+                    s.set_vehicle_backlog(q, now);
+                    s.tick(now)
+                }
+            };
+            if actions.contains(&Action::SendZeroVelocity) {
+                (stopped, missed) = (true, false);
+            }
+            if s.state() == State::Active {
+                stopped = false;
+            }
+            if queued {
+                prop_assert!(s.gate_control(now).is_err());
+                let acts_on_old_mode = actions.iter().any(|a| matches!(
+                    a,
+                    Action::SendFallbackMode(_) | Action::Report(Event::ControlRestored { .. })
+                ));
+                prop_assert!(!acts_on_old_mode, "{:?}", actions);
+                prop_assert!(before == State::Active || s.state() != State::Active);
+            } else if view == Some((guided, true)) {
+                prop_assert!(!missed, "a missed deadline was forgotten");
+                if now - heard > timeout {
+                    prop_assert!(stopped, "no stop for a silent companion");
+                }
+            } else {
+                missed = false;
+            }
+        }
+    }
+
     /// The bare state machine, without the routing core around it.
     #[test]
     fn supervisor_never_restores_authority_on_companion_input(

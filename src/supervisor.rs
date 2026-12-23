@@ -208,6 +208,9 @@ pub struct Supervisor {
     /// Since when flight controller data newer than `vehicle` has been waiting
     /// without a break, see [`Supervisor::set_vehicle_backlog`].
     backlog_since_ms: Option<u64>,
+    /// Length of a companion silence past the deadline that ended while the
+    /// watchdog was waiting for the queue. Judged once the queue is empty.
+    missed_deadline_ms: Option<u64>,
 }
 
 /// Window in which a guided-mode exit is attributed to a companion request.
@@ -227,6 +230,7 @@ impl Supervisor {
             trip: None,
             companion_mode_request: None,
             backlog_since_ms: None,
+            missed_deadline_ms: None,
         }
     }
 
@@ -334,6 +338,12 @@ impl Supervisor {
         // came back after its deadline but before the next tick was still
         // lost, and refreshing the timestamp would hide it.
         self.evaluate(now_ms, &mut actions);
+        if self.backlog_since_ms.is_some() && self.trip_due(now_ms) {
+            // No verdict yet: the queue may hold a pilot's mode change. Keep
+            // the overrun, or the queue would hide it.
+            let silent = self.companion_age_ms(now_ms);
+            self.missed_deadline_ms = self.missed_deadline_ms.max(Some(silent));
+        }
         self.companion_last_hb_ms = Some(now_ms);
         self.evaluate(now_ms, &mut actions);
         actions
@@ -512,7 +522,9 @@ impl Supervisor {
         match self.state {
             State::YieldedToPilot => self.restore("vehicle_returned_to_guided", actions),
             State::WatchdogTripped
-                if self.trip.is_some_and(|t| t.left_guided) && !self.companion_stale(now_ms) =>
+                if self.trip.is_some_and(|t| t.left_guided)
+                    && !self.companion_stale(now_ms)
+                    && self.missed_deadline_ms.is_none() =>
             {
                 self.restore("companion_recovered_and_vehicle_guided", actions);
             }
@@ -565,7 +577,9 @@ impl Supervisor {
             actions.push(Action::SendFallbackMode(mode));
         }
         actions.push(Action::Report(Event::WatchdogTrip {
-            stale_ms: self.companion_age_ms(now_ms),
+            stale_ms: self
+                .companion_age_ms(now_ms)
+                .max(self.missed_deadline_ms.take().unwrap_or(0)),
             attempt,
             fallback_mode: mode,
             escalated,
@@ -606,17 +620,25 @@ impl Supervisor {
         actions.push(Action::Report(Event::ControlRestored { reason }));
     }
 
+    /// True when the vehicle was last seen armed in guided, the companion is
+    /// silent or was for too long while the queue was busy, and no trip has
+    /// stopped the vehicle since it entered guided. The authority state does
+    /// not matter: the stop is also due while a return to guided waits for the
+    /// queue, and after the vehicle heartbeat has expired.
+    fn trip_due(&self, now_ms: u64) -> bool {
+        self.vehicle
+            .is_some_and(|v| v.armed && v.mode == self.cfg.guided_mode)
+            && (self.companion_stale(now_ms) || self.missed_deadline_ms.is_some())
+            && self.trip.is_none_or(|t| t.left_guided)
+    }
+
     fn evaluate(&mut self, now_ms: u64, actions: &mut Vec<Action>) {
         let Some(v) = self.vehicle else {
             return;
         };
         let guided = v.mode == self.cfg.guided_mode;
         let stale = self.companion_stale(now_ms);
-        // Last seen armed in guided, the companion is silent, and no trip has
-        // stopped the vehicle since it entered guided. The authority state
-        // does not matter: the stop is also due while a return to guided
-        // waits for the queue, and after the vehicle heartbeat has expired.
-        let trip_due = guided && v.armed && stale && self.trip.is_none_or(|t| t.left_guided);
+        let trip_due = self.trip_due(now_ms);
         if let Some(since) = self.backlog_since_ms {
             // Newer telemetry waits. Only a trip may go ahead, and only when
             // the queue has not run empty for a whole state timeout, or when
@@ -632,6 +654,9 @@ impl Supervisor {
             self.trip(now_ms, actions);
             return;
         }
+        // The newest mode is in view and asks for no stop: the pilot has the
+        // vehicle, it is disarmed, or it was stopped already.
+        self.missed_deadline_ms = None;
         match self.state {
             State::AwaitingVehicle | State::YieldedToPilot | State::Active => {}
             State::WatchdogTripped => {
@@ -903,6 +928,7 @@ pub(crate) mod tests {
         let mut s = flying(0);
         s.on_vehicle_heartbeat(1, 1, &hb(0, true), 100);
         s.on_vehicle_heartbeat_queued(1, 1, &hb(4, true), 200, true);
+        s.on_companion_heartbeat(255, 190, 400);
         s.on_companion_heartbeat(255, 190, 700);
         s.set_vehicle_backlog(false, 701);
         assert_eq!(s.tick(701), Vec::new());
@@ -1865,6 +1891,60 @@ pub(crate) mod tests {
         s.on_vehicle_heartbeat(1, 1, &hb(4, false), 400);
         assert!(s.on_companion_heartbeat(255, 190, 700).is_empty());
         assert_eq!(s.gate_control(700), Ok(()));
+    }
+
+    /// The same with telemetry queued. The verdict has to wait for the newest
+    /// mode, and the heartbeat that arrives meanwhile must not cancel it.
+    #[test]
+    fn queued_telemetry_does_not_hide_a_missed_companion_deadline() {
+        for (last_mode, last_armed) in [(4, true), (0, true), (4, false)] {
+            let mut s = flying(0);
+            s.on_vehicle_heartbeat_queued(1, 1, &hb(4, true), 400, true);
+            assert!(s.on_companion_heartbeat(255, 190, 700).is_empty());
+            assert!(s.on_companion_heartbeat(255, 190, 750).is_empty());
+            assert!(s.tick(760).is_empty());
+            let a = s.on_vehicle_heartbeat(1, 1, &hb(last_mode, last_armed), 800);
+            if (last_mode, last_armed) == (4, true) {
+                assert!(has_trip(&a), "{a:?}");
+                assert!(events(&a)
+                    .iter()
+                    .any(|e| matches!(e, Event::WatchdogTrip { stale_ms: 700, .. })));
+                assert_eq!(s.gate_control(800), Err("watchdog_tripped"));
+            } else {
+                // The pilot has it, or it is on the ground. The overrun is
+                // settled and does not come back with the next flight.
+                assert!(!sends_mode(&a) && !a.contains(&Action::SendZeroVelocity));
+                s.on_companion_heartbeat(255, 190, 850);
+                let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 900);
+                assert!(!a.contains(&Action::SendZeroVelocity), "{a:?}");
+                assert_eq!(s.gate_control(900), Ok(()));
+            }
+        }
+
+        // After a confirmed fallback and a return to guided it counts again,
+        // and control is not handed back for a moment first.
+        let mut s = flying(0);
+        s.on_vehicle_heartbeat(1, 1, &hb(4, true), 501);
+        s.on_vehicle_heartbeat(1, 1, &hb(5, true), 600);
+        s.on_vehicle_heartbeat_queued(1, 1, &hb(4, true), 700, true);
+        s.on_companion_heartbeat(255, 190, 710);
+        s.set_vehicle_backlog(false, 720);
+        let a = s.tick(720);
+        assert!(has_trip(&a), "{a:?}");
+        assert_eq!(events(&a).len(), 1, "{a:?}");
+
+        // An overrun the watchdog has acted on is not judged twice.
+        let mut s = flying(0);
+        for t in (10..=1100).step_by(10) {
+            s.set_vehicle_backlog(true, t);
+            s.tick(t);
+        }
+        assert_eq!(s.state(), State::WatchdogTripped);
+        s.on_companion_heartbeat(255, 190, 1110);
+        s.on_vehicle_heartbeat_queued(1, 1, &hb(5, true), 1120, true);
+        let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1130);
+        assert!(!a.contains(&Action::SendZeroVelocity), "{a:?}");
+        assert_eq!(s.state(), State::Active);
     }
 
     /// `custom_mode` means nothing without MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
