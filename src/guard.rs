@@ -157,6 +157,7 @@ pub struct Guard {
     supervisor: Supervisor,
     audit: Box<dyn AuditSink>,
     coalescer: Coalescer,
+    link_coalescer: Coalescer,
     seq_fc: u8,
     seq_companion: u8,
     command_records: usize,
@@ -216,9 +217,12 @@ const WITHHELD_HEARTBEAT_IDENTITIES: usize = 16;
 /// a request repeated faster than the stream itself stops it for good.
 const PROTECTED_INTERVAL_SPACING_MS: u64 = 5_000;
 /// Companion link events that get their own audit record within one
-/// coalescing window. Later ones are folded per reason and counted. This
-/// bounds what a client that connects and disconnects in a loop can cost.
+/// window. Later ones are folded per reason and counted. This bounds what a
+/// client that connects and disconnects in a loop can cost.
 const LINK_EVENTS_PER_WINDOW: usize = 8;
+/// Shortest window for companion link events. The bound has to hold with
+/// `coalesce_window_ms = 0` too, which turns the folding of decisions off.
+const LINK_EVENT_WINDOW_MIN_MS: u64 = 1_000;
 /// Coalescer class for companion link events over that budget.
 const CLASS_LINK_EVENT: u32 = u32::MAX - 3;
 
@@ -229,6 +233,7 @@ impl Guard {
             .with_heartbeat_freshness_ms(cfg.supervisor.vehicle_state_timeout_ms);
         let supervisor = Supervisor::new(cfg.supervisor.clone(), now_ms);
         let coalescer = Coalescer::new(cfg.coalesce_window_ms);
+        let link_coalescer = Coalescer::new(cfg.coalesce_window_ms.max(LINK_EVENT_WINDOW_MIN_MS));
         let next_stats_ms = now_ms + cfg.stats_interval_ms;
         Guard {
             cfg,
@@ -236,6 +241,7 @@ impl Guard {
             supervisor,
             audit,
             coalescer,
+            link_coalescer,
             seq_fc: 0,
             seq_companion: 0,
             command_records: 0,
@@ -287,7 +293,8 @@ impl Guard {
     /// records are synced one by one, so an unbounded stream of them would
     /// push watchdog and override records out of the audit queue and ring.
     pub fn companion_link_event(&mut self, now_ms: u64, reason: &'static str, detail: Value) {
-        if now_ms.saturating_sub(self.link_events_since_ms) >= self.cfg.coalesce_window_ms {
+        let window = self.cfg.coalesce_window_ms.max(LINK_EVENT_WINDOW_MIN_MS);
+        if now_ms.saturating_sub(self.link_events_since_ms) >= window {
             self.link_events = 0;
             self.link_events_since_ms = now_ms;
         }
@@ -296,7 +303,7 @@ impl Guard {
             self.system_event(now_ms, reason, detail);
             return;
         }
-        if let Some(n) = self.coalescer.admit_from(
+        if let Some(n) = self.link_coalescer.admit_from(
             Kind::System,
             CLASS_LINK_EVENT,
             reason,
@@ -420,7 +427,8 @@ impl Guard {
     /// Write every pending coalesced count. Call before shutdown so the log
     /// accounts for every decision.
     pub fn flush_audit(&mut self, now_ms: u64) {
-        let tails = self.coalescer.take_all();
+        let mut tails = self.coalescer.take_all();
+        tails.extend(self.link_coalescer.take_all());
         self.record_tails(tails, now_ms);
     }
 
@@ -1443,7 +1451,8 @@ impl Guard {
 
         if now_ms >= self.next_tail_flush_ms {
             self.next_tail_flush_ms = now_ms + TAIL_FLUSH_MS;
-            let tails = self.coalescer.take_idle(now_ms);
+            let mut tails = self.coalescer.take_idle(now_ms);
+            tails.extend(self.link_coalescer.take_idle(now_ms));
             self.record_tails(tails, now_ms);
         }
 
@@ -3327,6 +3336,27 @@ pub(crate) mod tests {
                 .sum();
             assert_eq!(n, 1000, "command {command}");
         }
+    }
+
+    /// The bound may not depend on the folding of decisions being on.
+    #[test]
+    fn companion_connection_churn_is_bounded_without_a_coalescing_window() {
+        let mut r = Rig::flying();
+        assert_eq!(r.guard.cfg.coalesce_window_ms, 0);
+        let before = r.sink.events().len();
+        for i in 0..5_000u64 {
+            r.guard
+                .companion_link_event(1_000 + i, "companion_connected", json!({"peer": i}));
+        }
+        r.guard.flush_audit(6_000);
+        let events = r.sink.events().split_off(before);
+        assert!(
+            events.len() <= 6 * (LINK_EVENTS_PER_WINDOW + 1),
+            "{}",
+            events.len()
+        );
+        let total: u32 = events.iter().map(|e| 1 + e.suppressed.unwrap_or(0)).sum();
+        assert_eq!(total, 5_000, "every event is accounted for");
     }
 
     /// A client that reconnects in a loop used to add two records per
