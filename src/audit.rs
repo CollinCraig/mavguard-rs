@@ -269,6 +269,11 @@ pub struct RingConfig {
 pub struct RingWriter {
     cfg: RingConfig,
     file: File,
+    /// `file` is not the active file: a rotation moved or removed that and
+    /// could not open a new one yet. Nothing may be written until
+    /// [`RingWriter::reopen`] succeeds, or a record short enough to fit
+    /// would land in the newest rotated file.
+    detached: bool,
     size: u64,
     next_seq: u64,
     /// The last write failed and may have left part of a line behind.
@@ -320,6 +325,7 @@ impl RingWriter {
         Ok(RingWriter {
             cfg,
             file,
+            detached: false,
             size,
             next_seq: last_seq.map_or(1, |s| s + 1),
             torn: false,
@@ -339,13 +345,17 @@ impl RingWriter {
     pub fn append(&mut self, ev: &Event) -> io::Result<u64> {
         let seq = self.next_seq;
         self.next_seq += 1;
+        if self.detached {
+            self.reopen()?;
+        }
         let mut line = render_line(seq, ev);
+        let needed = line.len() as u64 + u64::from(self.torn);
+        if self.size + needed > self.cfg.max_file_bytes && self.size > 0 {
+            self.rotate()?;
+        }
         if self.torn {
             // Keep a half-written record from swallowing this one.
             line.insert(0, b'\n');
-        }
-        if self.size + line.len() as u64 > self.cfg.max_file_bytes && self.size > 0 {
-            self.rotate()?;
         }
         self.torn = true;
         self.file.write_all(&line)?;
@@ -379,43 +389,61 @@ impl RingWriter {
     }
 
     fn rotate(&mut self) -> io::Result<()> {
+        self.retire_active()?;
+        self.reopen()
+    }
+
+    /// First half of a rotation: move the active file into the ring, or
+    /// empty it when the ring has only one file. From then on the writer is
+    /// detached.
+    fn retire_active(&mut self) -> io::Result<()> {
         self.file.sync_all()?;
+        self.dirty = false;
         let dir = &self.cfg.dir;
         let active = Self::active_path(dir);
         if self.cfg.max_files == 1 {
-            self.file = OpenOptions::new()
+            OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&active)?;
-            // Reopen in append mode so every write lands at the end.
-            self.file = OpenOptions::new().append(true).open(&active)?;
-        } else {
+        } else if active.exists() {
             // Every step can fail and be tried again with the next record, so
-            // files are shifted only while there is an active file to rotate
-            // and slot 1 is taken. A retry must not delete more history.
+            // the older files are shifted only when slot 1 is taken. A retry
+            // must not delete more history.
             let newest = Self::rotated_path(dir, 1);
-            if active.exists() {
-                if newest.exists() {
-                    let oldest = Self::rotated_path(dir, self.cfg.max_files - 1);
-                    if oldest.exists() {
-                        fs::remove_file(&oldest)?;
-                    }
-                    for n in (1..self.cfg.max_files - 1).rev() {
-                        let from = Self::rotated_path(dir, n);
-                        if from.exists() {
-                            fs::rename(&from, Self::rotated_path(dir, n + 1))?;
-                        }
+            if newest.exists() {
+                let oldest = Self::rotated_path(dir, self.cfg.max_files - 1);
+                if oldest.exists() {
+                    fs::remove_file(&oldest)?;
+                }
+                for n in (1..self.cfg.max_files - 1).rev() {
+                    let from = Self::rotated_path(dir, n);
+                    if from.exists() {
+                        fs::rename(&from, Self::rotated_path(dir, n + 1))?;
                     }
                 }
-                fs::rename(&active, &newest)?;
             }
-            self.file = OpenOptions::new().create(true).append(true).open(&active)?;
+            fs::rename(&active, &newest)?;
         }
-        sync_dir(dir);
-        self.size = 0;
-        self.torn = false;
-        self.dirty = false;
+        // Otherwise someone removed the active file. There is nothing to
+        // rename, and shifting the older files anyway would delete one of
+        // them on every record until the whole history is gone.
+        self.detached = true;
+        Ok(())
+    }
+
+    /// Second half of a rotation: open the active file, creating it if needed.
+    fn reopen(&mut self) -> io::Result<()> {
+        let active = Self::active_path(&self.cfg.dir);
+        // Append mode, so every write lands at the end.
+        let file = OpenOptions::new().create(true).append(true).open(&active)?;
+        self.size = file.metadata()?.len();
+        // A file someone else left here may end in the middle of a line.
+        self.torn = self.size > 0;
+        self.file = file;
+        self.detached = false;
+        sync_dir(&self.cfg.dir);
         Ok(())
     }
 }
@@ -1014,6 +1042,42 @@ pub(crate) mod tests {
             let now = fs::read(RingWriter::rotated_path(&dir, n)).unwrap();
             assert_eq!(&now, before, "rotated file {n}");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The rotation renames the active file and then cannot create a new one.
+    /// The writer still held the renamed file and its size, so a record too
+    /// long for the file failed but a shorter one was appended to `.1`.
+    #[test]
+    fn failed_rotation_never_writes_into_the_rotated_file() {
+        let dir = scratch_dir("failed-rotation");
+        let mut w = RingWriter::open(cfg(&dir, 4096, 3)).unwrap();
+        while w.size < 3600 {
+            w.append(&ev(Kind::System, "old")).unwrap();
+        }
+        let last = w.next_seq() - 1;
+        let active = RingWriter::active_path(&dir);
+        let rotated = RingWriter::rotated_path(&dir, 1);
+        // The rename succeeds, then something keeps the name from being
+        // opened again.
+        w.retire_active().unwrap();
+        fs::create_dir(&active).unwrap();
+        let before = fs::read(&rotated).unwrap();
+        let short = ev(Kind::WatchdogTrip, "trip");
+        assert!(w.size + (render_line(last + 1, &short).len() as u64) < 4096);
+        for _ in 0..3 {
+            assert!(w.append(&short).is_err());
+        }
+        assert_eq!(fs::read(&rotated).unwrap(), before);
+        // The name can be used again: the log goes on, and the gap in the
+        // numbers shows the three lost records.
+        fs::remove_dir(&active).unwrap();
+        assert_eq!(w.append(&short).unwrap(), last + 4);
+        let lines = read_lines(&active);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["seq"], last + 4);
+        assert_eq!(w.size, fs::metadata(&active).unwrap().len());
+        assert_eq!(fs::read(&rotated).unwrap(), before);
         fs::remove_dir_all(&dir).unwrap();
     }
 
