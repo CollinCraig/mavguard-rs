@@ -146,10 +146,13 @@ vehicle moves in that time (0.3 m at 3 m/s). Without such a pair inside
 `telemetry_timeout_ms` the target is refused with
 `position_telemetry_mismatched`. At the default 10 Hz the streams normally
 overlap that closely; at a lower `position_rate_hz` they may not, and
-`LOCAL_NED` position targets can then be refused. Position targets outside the window are moved
-onto its edge. Vertical velocity is limited so the vehicle cannot cross an
-edge within `velocity_horizon_s`. `NAV_TAKEOFF` altitude is clamped into the
-window.
+`LOCAL_NED` position targets can then be refused. When home moves, the pair is
+void and the target is refused until a new pair has arrived. A new
+`HOME_POSITION`, an arming, or altitudes that place home more than 0.1 m away
+from where the pair had it all count as a move. Position targets outside the
+window are moved onto its edge. Vertical velocity is limited so the vehicle
+cannot cross an edge within `velocity_horizon_s`. `NAV_TAKEOFF` altitude is
+clamped into the window.
 
 `velocity_horizon_s` defaults to 3 seconds, ArduCopter's default
 `GUID_TIMEOUT`. A velocity setpoint is checked when it arrives, and the

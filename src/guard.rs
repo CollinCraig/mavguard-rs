@@ -1341,6 +1341,7 @@ impl Guard {
                 );
             }
             SupEvent::ArmedUnobserved => {
+                self.policy.require_new_pair();
                 // The arming itself was not seen (first heartbeat, or the
                 // first after a heartbeat gap), so the vehicle may already be
                 // flying. Latching the fallback home here would move the

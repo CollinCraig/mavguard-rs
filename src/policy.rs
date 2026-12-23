@@ -489,6 +489,10 @@ pub struct PolicyConfig {
 /// error in the origin, so this bounds it: 0.3 m at 3 m/s.
 pub const MAX_POSITION_PAIR_SKEW_MS: u64 = 100;
 
+/// Largest change of the altitude a GLOBAL_POSITION_INT measures its relative
+/// altitude from that still counts as the same home. Rounding stays far below.
+const HOME_ALT_TOLERANCE_M: f64 = 0.1;
+
 /// Latest valid global position fix.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GlobalFix {
@@ -506,6 +510,14 @@ pub struct GlobalFix {
     pub boot_ms: u32,
     /// Monotonic receive time, milliseconds.
     pub t_ms: u64,
+}
+
+impl GlobalFix {
+    /// Altitude of home, AMSL meters. The relative altitude is measured from
+    /// the autopilot's home, so this recovers it wherever the vehicle is.
+    fn home_alt_amsl_m(&self) -> f64 {
+        self.alt_amsl_m - self.rel_alt_m
+    }
 }
 
 /// Latest local position fix.
@@ -769,6 +781,9 @@ pub struct PolicyEngine {
     local: Option<LocalFix>,
     /// Newest two fixes that describe the same moment.
     pair: Option<(GlobalFix, LocalFix)>,
+    /// False from a change of home until the next global fix: the one held is
+    /// then from before the change and may not be paired.
+    global_pairs: bool,
     home: Option<Home>,
     /// Age at which the supervisor stops trusting the vehicle heartbeat.
     heartbeat_freshness_ms: Option<u64>,
@@ -782,6 +797,7 @@ impl PolicyEngine {
             global: None,
             local: None,
             pair: None,
+            global_pairs: false,
             home: None,
             heartbeat_freshness_ms: None,
         }
@@ -854,6 +870,9 @@ impl PolicyEngine {
     /// that a restarted autopilot, whose clock starts over, cannot match a
     /// fix from before.
     fn update_pair(&mut self) {
+        if !self.global_pairs {
+            return;
+        }
         if let (Some(g), Some(l)) = (self.global, self.local) {
             let observed = g.boot_ms.wrapping_sub(l.boot_ms) as i32;
             if u64::from(observed.unsigned_abs()) <= MAX_POSITION_PAIR_SKEW_MS
@@ -862,6 +881,16 @@ impl PolicyEngine {
                 self.pair = Some((g, l));
             }
         }
+    }
+
+    /// Forget the pair, and pair nothing before the next global fix. Call it
+    /// when home may have moved: the relative altitude in a pair counts from
+    /// the home of its time, and would shift every LOCAL_NED target judged
+    /// with it by as much as home moved. The autopilot sends its messages in
+    /// order, so a fix that follows the change counts from the new home.
+    pub fn require_new_pair(&mut self) {
+        self.pair = None;
+        self.global_pairs = false;
     }
 
     /// Ingest GLOBAL_POSITION_INT from the autopilot. A fix at exactly
@@ -892,7 +921,15 @@ impl PolicyEngine {
             boot_ms: g.time_boot_ms,
             t_ms: now_ms,
         };
+        // The two altitudes tell where home is. That moved: the pair is void,
+        // whether or not a HOME_POSITION has said so.
+        if self.pair.is_some_and(|(g, _)| {
+            (g.home_alt_amsl_m() - fix.home_alt_amsl_m()).abs() > HOME_ALT_TOLERANCE_M
+        }) {
+            self.pair = None;
+        }
         self.global = Some(fix);
+        self.global_pairs = true;
         self.update_pair();
         if self.home.is_none() {
             let home = Self::home_from_fix(&fix, HomeSource::StartupFix);
@@ -906,9 +943,7 @@ impl PolicyEngine {
         Home {
             lat_deg: fix.lat_deg,
             lon_deg: fix.lon_deg,
-            // relative_alt is already measured from the autopilot's home, so
-            // this recovers the home altitude wherever the vehicle is.
-            alt_amsl_m: fix.alt_amsl_m - fix.rel_alt_m,
+            alt_amsl_m: fix.home_alt_amsl_m(),
             source,
         }
     }
@@ -947,6 +982,12 @@ impl PolicyEngine {
             return None;
         }
         self.home = Some(home);
+        self.require_new_pair();
+        // Offsets and velocities are judged from the newest fix. Until the
+        // next one arrives, count its altitude from the new home as well.
+        if let Some(g) = self.global.as_mut() {
+            g.rel_alt_m = g.alt_amsl_m - home.alt_amsl_m;
+        }
         Some(home)
     }
 
@@ -954,6 +995,8 @@ impl PolicyEngine {
     /// has been received, the fallback home is moved to the arming location,
     /// which is where ArduPilot sets its own home.
     pub fn on_armed(&mut self, now_ms: u64) -> Option<Home> {
+        // Known home or not, the autopilot may have moved it just now.
+        self.require_new_pair();
         if matches!(self.home, Some(h) if h.source == HomeSource::HomePosition) {
             return None;
         }
@@ -2130,6 +2173,80 @@ pub(crate) mod tests {
             assert!(near(c[0].requested, 31.0), "{c:?}");
             assert!(near(m.z as f64, -30.0));
         }
+    }
+
+    fn gpi_with_home(boot_ms: u32, amsl: f64, home_amsl: f64) -> GlobalPositionInt {
+        GlobalPositionInt {
+            alt: (amsl * 1e3).round() as i32,
+            ..gpi_when(boot_ms, 0.0, amsl - home_amsl)
+        }
+    }
+
+    fn home_at(amsl: f64) -> HomePosition {
+        HomePosition {
+            altitude: (amsl * 1e3).round() as i32,
+            ..home_msg()
+        }
+    }
+
+    /// Home and the EKF origin are at 500 m, the vehicle at 510 m. Then home
+    /// moves down to 495 m. The pair from before still says that the origin is
+    /// at home, and a target 35 m above the new home looked like 30 m.
+    #[test]
+    fn moving_home_voids_the_cached_position_pair() {
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -30.0;
+        // HOME_POSITION tells, only the altitudes of the next fix do, or the
+        // vehicle arms, which is when ArduPilot moves home.
+        for how in ["home position", "altitudes", "armed"] {
+            let mut e = PolicyEngine::new(test_config());
+            e.on_home_position(&home_at(500.0));
+            e.on_global_position(&gpi_with_home(5000, 510.0, 500.0), 1000);
+            e.on_local_position(&lpn(5000, 0.0, 0.0, -10.0), 1000);
+            assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+            let refused = |e: &PolicyEngine, t: u64| {
+                assert_eq!(
+                    denied(e.evaluate_local_setpoint(&sp, t)),
+                    "position_telemetry_mismatched",
+                    "{how} at {t}"
+                );
+            };
+            match how {
+                "home position" => assert!(e.on_home_position(&home_at(495.0)).is_some()),
+                "armed" => assert!(e.on_armed(1010).is_none()),
+                _ => {}
+            }
+            if how != "altitudes" {
+                refused(&e, 1010);
+                // A local position that would match the fix from before.
+                e.on_local_position(&lpn(5050, 0.0, 0.0, -10.0), 1050);
+                refused(&e, 1050);
+            }
+            // The newer fix has no partner yet.
+            e.on_global_position(&gpi_with_home(5300, 510.0, 495.0), 1300);
+            refused(&e, 1300);
+            // Its partner arrives: 35 m, clamped to 30 m above the new home.
+            e.on_local_position(&lpn(5300, 0.0, 0.0, -10.0), 1310);
+            let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1310));
+            assert!(near(c[0].requested, 35.0), "{how}: {c:?}");
+            assert!(near(m.z as f64, -25.0), "{how}: {}", m.z);
+        }
+    }
+
+    /// The newest fix counts from the old home until the next one arrives.
+    /// Offsets start from it, so it must follow the new home at once.
+    #[test]
+    fn moving_home_applies_to_offset_targets_at_once() {
+        let mut e = PolicyEngine::new(test_config());
+        e.on_home_position(&home_at(500.0));
+        e.on_global_position(&gpi_with_home(5000, 510.0, 500.0), 1000);
+        let mut sp = local(POS_ONLY, frame::LOCAL_OFFSET_NED);
+        sp.z = -20.0;
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+        e.on_home_position(&home_at(495.0));
+        let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1010));
+        assert!(near(c[0].requested, 35.0), "{c:?}");
+        assert!(near(m.z as f64, -15.0));
     }
 
     /// Two streams never arrive in the same instant. The last pair that did

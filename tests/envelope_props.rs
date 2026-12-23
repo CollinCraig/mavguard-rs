@@ -23,14 +23,16 @@ fn shipped() -> PolicyConfig {
         .policy
 }
 
-fn global(boot_ms: u32, p: [f64; 3], hdg: u16) -> GlobalPositionInt {
+/// The vehicle at `p`, as an autopilot reports it whose home is `home_up` above
+/// the first one.
+fn global(boot_ms: u32, p: [f64; 3], home_up: f64, hdg: u16) -> GlobalPositionInt {
     let m_per_deg = 6_378_137.0f64.to_radians();
     GlobalPositionInt {
         time_boot_ms: boot_ms,
         lat: ((LAT + p[0] / m_per_deg) * 1e7).round() as i32,
         lon: ((LON + p[1] / (m_per_deg * LAT.to_radians().cos())) * 1e7).round() as i32,
         alt: ((500.0 + p[2]) * 1e3).round() as i32,
-        relative_alt: (p[2] * 1e3).round() as i32,
+        relative_alt: ((p[2] - home_up) * 1e3).round() as i32,
         vx: 0,
         vy: 0,
         vz: 0,
@@ -56,6 +58,8 @@ proptest! {
         origin in point(40.0, -15.0..15.0),
         moved in point(15.0, -3.0..3.0),
         lone_fix in any::<bool>(),
+        // Home may move up or down before that newer position.
+        home_moves in prop_oneof![Just(0.0), -8.0..8.0f64],
         which in 0usize..3,
         hdg in prop_oneof![0u16..36_000, Just(u16::MAX)],
         pos in point(90.0, -40.0..40.0),
@@ -65,7 +69,7 @@ proptest! {
         let lim = cfg.limits.clone();
         let mut e = PolicyEngine::new(cfg);
         // The first fix, at home and on the ground, sets home.
-        e.on_global_position(&global(1, [0.0; 3], hdg), 0);
+        e.on_global_position(&global(1, [0.0; 3], 0.0, hdg), 0);
         e.on_local_position(&LocalPositionNed {
             time_boot_ms: 5_000,
             x: (at[0] - origin[0]) as f32,
@@ -75,15 +79,16 @@ proptest! {
             vy: 0.0,
             vz: 0.0,
         }, 1_000);
-        e.on_global_position(&global(5_000, at, hdg), 1_000);
+        e.on_global_position(&global(5_000, at, 0.0, hdg), 1_000);
         // A newer global position without its local partner must not move the
         // origin, but it is where offsets start from.
         let mut newest = at;
+        let home_up = if lone_fix { home_moves } else { 0.0 };
         if lone_fix {
             for i in 0..3 {
                 newest[i] += moved[i];
             }
-            e.on_global_position(&global(5_300, newest, hdg), 1_300);
+            e.on_global_position(&global(5_300, newest, home_up, hdg), 1_300);
         }
         let f = [frame::LOCAL_NED, frame::LOCAL_OFFSET_NED, frame::BODY_OFFSET_NED][which];
         let sp = SetPositionTargetLocalNed {
@@ -108,9 +113,10 @@ proptest! {
             Verdict::Allow => sp,
             Verdict::Clamped(m, _) => m,
             Verdict::Deny(d) => {
-                // The pair is fresh, so only the envelope may refuse it.
+                // The pair is fresh, so only the envelope may refuse it, or a
+                // home that has moved since.
                 prop_assert!(
-                    !matches!(
+                    home_up != 0.0 || !matches!(
                         d.code,
                         "position_telemetry_mismatched" | "local_position_unavailable"
                     ),
@@ -134,14 +140,16 @@ proptest! {
                 let y = f64::from(sent.y) + t * f64::from(sent.vy);
                 let n = start[0] + x * cos - y * sin;
                 let east = start[1] + x * sin + y * cos;
-                let up = start[2] - f64::from(sent.z) - t * f64::from(sent.vz);
+                let up = start[2] - home_up - f64::from(sent.z) - t * f64::from(sent.vz);
                 // Rounding of the coordinates and the flat earth, at most.
                 prop_assert!(
                     n.hypot(east) <= lim.max_radius_m + 0.1,
                     "{} m from home after {t} s", n.hypot(east)
                 );
+                // A home that moved by up to 0.1 m counts as the same one.
+                let slack = 0.01 + home_up.abs().min(0.11);
                 prop_assert!(
-                    (lim.min_alt_m - 0.01..=lim.max_alt_m + 0.01).contains(&up),
+                    (lim.min_alt_m - slack..=lim.max_alt_m + slack).contains(&up),
                     "{up} m up after {t} s"
                 );
             }
