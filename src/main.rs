@@ -182,6 +182,12 @@ async fn shutdown_signal() {
 }
 
 fn main() -> ExitCode {
+    let code = run();
+    log::flush();
+    code
+}
+
+fn run() -> ExitCode {
     let args = match parse_args(std::env::args().skip(1)) {
         Parsed::Run(a) => a,
         Parsed::Exit(code) => return code,

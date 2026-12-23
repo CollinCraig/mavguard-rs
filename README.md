@@ -120,6 +120,11 @@ desktop, not flight data) are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 - **Position targets are bounded in space, not speed.** The autopilot flies to
   them at its own waypoint speed (8.9 m/s in SITL with a 3 m/s velocity limit).
   Lower the autopilot's waypoint speed or set `allow_position_targets = false`.
+- **A slow TCP autopilot link can delay the watchdog fallback.** With
+  `fc = "tcp://..."` to something that drains slower than companions send,
+  such as a serial bridge, frames already in the socket buffers go out first:
+  1.9 to 3.1 s in a flood test. Use the serial link, or keep companion
+  traffic well below the link rate.
 - **Absolute yaw is not rate limited.** Set `ATC_SLEW_YAW` at or below
   `max_yaw_rate_rad_s`. Yaw rates and `CONDITION_YAW` are clamped.
 - **It protects one link.** A second telemetry port or USB bypasses it. Wire

@@ -321,6 +321,21 @@ impl Supervisor {
         hb: &Heartbeat,
         now_ms: u64,
     ) -> Vec<Action> {
+        self.on_vehicle_heartbeat_queued(sysid, compid, hb, now_ms, false)
+    }
+
+    /// Like [`Supervisor::on_vehicle_heartbeat`]. `superseded` says that newer
+    /// flight controller bytes are already waiting, as after a link stall. The
+    /// mode in this heartbeat may then be out of date, so it updates the state
+    /// but sends nothing: the newest heartbeat or the next tick decides.
+    pub fn on_vehicle_heartbeat_queued(
+        &mut self,
+        sysid: u8,
+        compid: u8,
+        hb: &Heartbeat,
+        now_ms: u64,
+        superseded: bool,
+    ) -> Vec<Action> {
         let mut actions = Vec::new();
         if !self.is_vehicle(sysid, compid)
             || hb.autopilot == MAV_AUTOPILOT_INVALID
@@ -428,7 +443,9 @@ impl Supervisor {
                 }
             }
         }
-        self.evaluate(now_ms, &mut actions);
+        if !superseded {
+            self.evaluate(now_ms, &mut actions);
+        }
         actions
     }
 

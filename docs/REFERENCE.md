@@ -166,6 +166,11 @@ home is kept, and its speed is capped so the look-ahead ends no farther than
 the far edge of the cylinder: an inbound setpoint cannot carry the vehicle
 through the fence and out the other side.
 
+**Position plus velocity.** ArduCopter does not stop at the target of such a
+setpoint: it moves the target at the velocity for `GUID_TIMEOUT` and then holds
+it there. The look-ahead is therefore applied from the target as well as from
+the vehicle.
+
 **Rate limits.** Horizontal speed is scaled as a vector so direction is
 preserved. Climb rate, descent rate and yaw rate are clamped individually.
 
@@ -193,7 +198,7 @@ how to validate can be put on the allowlist:
 | `COMPONENT_ARM_DISARM` | forced arm and forced disarm refused. Arming (param1 1) is refused with `arm_not_allowed` unless `allow_arm` is true, so with the default only a normal disarm is forwarded |
 | `CONDITION_YAW` | rate clamped to `max_yaw_rate_rad_s`. Rate 0, which ArduPilot reads as "use the default slew rate", is replaced with the limit. Negative rates are refused |
 | `DO_CHANGE_SPEED` | clamped to the rate limits |
-| `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz or stopped |
+| `REQUEST_MESSAGE`, `SET_MESSAGE_INTERVAL`, `GET_HOME_POSITION`, `REQUEST_PROTOCOL_VERSION`, `REQUEST_AUTOPILOT_CAPABILITIES` | the guard's own streams (`HEARTBEAT`, `GLOBAL_POSITION_INT`, `LOCAL_POSITION_NED`) cannot be slowed below 2 Hz or stopped, and a companion can change each of them at most once in 5 s, because ArduPilot restarts the interval on every request |
 
 A second list can never be allowlisted, whatever the configuration says:
 `DO_FENCE_ENABLE`, `DO_SET_SERVO`, `DO_REPEAT_SERVO`, `DO_SET_RELAY`,
@@ -298,7 +303,9 @@ The setpoint and the mode command travel on a separate urgent lane to the
 flight controller link. The link writer empties that lane before it takes
 the next forwarded frame, so a companion that floods the link with
 forwardable traffic can fill the forwarding queue, and have its own frames
-dropped, without delaying or dropping the fallback.
+dropped, without the fallback waiting behind that queue. Bytes already handed
+to the operating system cannot be overtaken. That matters on a slow TCP link,
+see [Slow TCP autopilot links](#slow-tcp-autopilot-links).
 
 The block is latched. A heartbeat that comes back does not restore control:
 the vehicle has to leave GUIDED and be put back into GUIDED (by the pilot or
@@ -368,6 +375,14 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
   they are parsed (`companion_rate_limited`, at most once a second per peer).
   Dropped bytes only ever lose companion traffic; they never let anything
   through.
+- **Full peer table.** Once 8 UDP peers are known, a new one can replace only
+  a peer that has been silent for 2 s, so a sender that rotates its source
+  port cannot evict an active companion.
+- **Hidden frames.** A companion frame is refused with `embedded_frame` when a
+  second valid MAVLink frame starts inside it, or straddles it and the
+  companion bytes forwarded just before. Otherwise an autopilot that loses a
+  few bytes on the link could decode the hidden frame. A frame that straddles
+  one of the guard's own frames is not checked.
 - **MAVLink 1 length check.** A MAVLink 1 header whose length is larger than
   its message allows is rejected at the header, without waiting for the rest
   of the frame or computing a checksum, so a stream of `0xFE` bytes costs no
@@ -385,6 +400,8 @@ Read this before trusting the envelope.
   vehicle or wind eats that margin. Size the envelope with margin, and keep the
   autopilot's own fence and failsafes configured. They are the last line, and
   the guard blocks companions from turning them off.
+- On a slow TCP autopilot link a flood can delay the watchdog fallback by
+  seconds, see [Slow TCP autopilot links](#slow-tcp-autopilot-links).
 - The yaw angle in a setpoint is not rate limited. A setpoint that sets an
   absolute yaw turns the vehicle at the autopilot's own slew rate
   (`ATC_SLEW_YAW` on ArduCopter). Set that at or below `max_yaw_rate_rad_s`.
@@ -423,6 +440,30 @@ Read this before trusting the envelope.
   hardware by its tests. Treat it as one layer, test it on your airframe
   with props off first, and keep a pilot on the sticks.
 
+### Slow TCP autopilot links
+
+The guard does not pace forwarded traffic to the speed of the autopilot link.
+With `fc = "tcp://host:port"` and a peer that drains slower than companions
+send (a serial-to-TCP bridge, a weak radio link), forwarded frames collect in
+the socket buffers of both machines. The watchdog's stop setpoint and mode
+command overtake the guard's own queue, but not bytes the operating system has
+already accepted.
+
+In a test with a `PING` flood and a peer draining 92,160 bytes/s (921600 baud),
+the fallback reached the autopilot 1.9 to 3.1 s after the trip, against no
+measurable delay on a quiet link. The delay depends on the socket buffers of
+both ends. It was measured on Windows over loopback only.
+
+This is a documented limit, not a setting: a rate limiter would sit in the path
+that every setpoint takes, and a smaller send buffer on the guard's side cannot
+bound the receive buffer of the peer. For flight:
+
+- Use `serial://`, as the shipped configurations do.
+- If the link has to be TCP, keep the total companion traffic well below what
+  the slowest hop can carry.
+- Keep the autopilot's own failsafes and the onboard Lua watchdog configured.
+  They do not depend on this link.
+
 ## Command line
 
 ```
@@ -439,7 +480,9 @@ Exit status: 0 clean shutdown or successful --check, 1 runtime failure,
 ```
 
 Operational logs go to stderr (with journald priority prefixes under
-systemd). Decisions go to the audit ring. `SIGTERM` and `SIGINT` shut down
+systemd). They are written by a separate thread behind a queue of 1024 lines: a
+stderr that is slow, blocked or closed costs log lines, which are counted, and
+never holds up frames. Decisions go to the audit ring. `SIGTERM` and `SIGINT` shut down
 cleanly and flush the ring.
 
 ## Configuration
@@ -468,8 +511,8 @@ Endpoint forms:
 | URL | Behavior |
 | --- | --- |
 | `serial:///dev/ttyAMA0:921600` | Serial port, 8N1. Baud defaults to 921600. Reopened if the device disappears |
-| `tcp://host:port` | TCP client with reconnect and backoff |
-| `tcp-listen://host:port` | TCP server, up to 8 clients, each with its own parser. A client that stops reading is disconnected |
+| `tcp://host:port` | TCP client with reconnect and backoff. As the `fc` endpoint, see [Slow TCP autopilot links](#slow-tcp-autopilot-links) |
+| `tcp-listen://host:port` | TCP server, up to 8 clients, each with its own parser. A client that stops reading is disconnected after a write has been blocked for 500 ms |
 | `udp://host:port` | UDP bound to that address. As a companion endpoint, peers are learned from their first datagram and forgotten after 30 s of silence. As the `fc` endpoint, only `fc_peer` is accepted |
 | `udpout://host:port` | UDP sent to a fixed remote |
 
@@ -582,6 +625,9 @@ way, or the same command being refused over and over) are written once per
 per command and reason, and commands the policy has no name for share one
 key. Denied `PARAM_SET` is folded per parameter and reason, for up to 16
 different parameters per window, and everything beyond that shares one key.
+Forwarded control commands get their own record up to 16 times per window, then
+fold per command, and companion connects and disconnects are recorded at most 8
+times a second, with the number left out in `peer_records_suppressed`.
 A denial storm therefore costs a bounded number of records per second
 instead of one storage sync per frame, and cannot push watchdog and override
 records out of the ring. Every denied command is still answered with its own

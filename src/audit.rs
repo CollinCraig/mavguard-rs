@@ -271,6 +271,8 @@ pub struct RingWriter {
     file: File,
     size: u64,
     next_seq: u64,
+    /// The last write failed and may have left part of a line behind.
+    torn: bool,
     dirty: bool,
     last_sync: Instant,
 }
@@ -320,6 +322,7 @@ impl RingWriter {
             file,
             size,
             next_seq: last_seq.map_or(1, |s| s + 1),
+            torn: false,
             dirty: false,
             last_sync: Instant::now(),
         })
@@ -330,16 +333,24 @@ impl RingWriter {
         self.next_seq
     }
 
-    /// Append one event. Returns the sequence number it was written with.
+    /// Append one event. Returns the sequence number it was written with. A
+    /// record that cannot be written uses its number up, so the loss shows as
+    /// a gap.
     pub fn append(&mut self, ev: &Event) -> io::Result<u64> {
         let seq = self.next_seq;
-        let line = render_line(seq, ev);
+        self.next_seq += 1;
+        let mut line = render_line(seq, ev);
+        if self.torn {
+            // Keep a half-written record from swallowing this one.
+            line.insert(0, b'\n');
+        }
         if self.size + line.len() as u64 > self.cfg.max_file_bytes && self.size > 0 {
             self.rotate()?;
         }
+        self.torn = true;
         self.file.write_all(&line)?;
+        self.torn = false;
         self.size += line.len() as u64;
-        self.next_seq += 1;
         self.dirty = true;
         if ev.kind.is_critical() {
             self.sync()?;
@@ -380,21 +391,30 @@ impl RingWriter {
             // Reopen in append mode so every write lands at the end.
             self.file = OpenOptions::new().append(true).open(&active)?;
         } else {
-            let oldest = Self::rotated_path(dir, self.cfg.max_files - 1);
-            if oldest.exists() {
-                fs::remove_file(&oldest)?;
-            }
-            for n in (1..self.cfg.max_files - 1).rev() {
-                let from = Self::rotated_path(dir, n);
-                if from.exists() {
-                    fs::rename(&from, Self::rotated_path(dir, n + 1))?;
+            // Every step can fail and be tried again with the next record, so
+            // files are shifted only while there is an active file to rotate
+            // and slot 1 is taken. A retry must not delete more history.
+            let newest = Self::rotated_path(dir, 1);
+            if active.exists() {
+                if newest.exists() {
+                    let oldest = Self::rotated_path(dir, self.cfg.max_files - 1);
+                    if oldest.exists() {
+                        fs::remove_file(&oldest)?;
+                    }
+                    for n in (1..self.cfg.max_files - 1).rev() {
+                        let from = Self::rotated_path(dir, n);
+                        if from.exists() {
+                            fs::rename(&from, Self::rotated_path(dir, n + 1))?;
+                        }
+                    }
                 }
+                fs::rename(&active, &newest)?;
             }
-            fs::rename(&active, Self::rotated_path(dir, 1))?;
             self.file = OpenOptions::new().create(true).append(true).open(&active)?;
         }
         sync_dir(dir);
         self.size = 0;
+        self.torn = false;
         self.dirty = false;
         Ok(())
     }
@@ -593,7 +613,7 @@ fn writer_loop(
     let mut report = |e: io::Error| {
         let due = last_error_report.is_none_or(|t| t.elapsed() >= Duration::from_secs(10));
         if due {
-            eprintln!("ERROR audit write failed: {e}");
+            crate::log::error(&format!("audit write failed: {e}"));
             last_error_report = Some(Instant::now());
         }
     };

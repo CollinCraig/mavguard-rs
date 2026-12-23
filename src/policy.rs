@@ -360,6 +360,10 @@ pub const DEFAULT_PASSTHROUGH: &[u32] = &[
     111, // TIMESYNC
 ];
 
+/// CONDITION_YAW rates below this are treated as 0. Far above the threshold
+/// at which ArduCopter does so, and slower than one turn in four days.
+const MIN_YAW_RATE_DEG_S: f32 = 1e-3;
+
 /// Name of a MAV_CMD the policy knows about.
 pub fn command_name(id: u16) -> Option<&'static str> {
     SUPPORTED_COMMANDS
@@ -591,6 +595,16 @@ pub enum CommandVerdict {
     Deny(Deny),
 }
 
+/// Position target of a setpoint, relative to home.
+struct Target {
+    /// North and east of home, or `None` when only a distance is known.
+    ne: Option<(f64, f64)>,
+    /// Horizontal distance from home, worst case when `ne` is `None`.
+    dist: f64,
+    /// Altitude above home that will be forwarded.
+    alt: f64,
+}
+
 struct Mask {
     pos: bool,
     vel: bool,
@@ -705,6 +719,20 @@ pub fn fence_velocity(
     let disc = (b * b - 4.0 * a * c).max(0.0);
     let s = ((-b + disc.sqrt()) / (2.0 * a)).clamp(0.0, 1.0);
     Some((v.0 * s, v.1 * s))
+}
+
+/// Largest factor in [0, 1] that keeps `p + v * horizon` inside the circle.
+/// Unlike [`fence_velocity`] it never turns the vector, so it can follow a
+/// limit that was applied from another point. `p` lies inside the circle.
+fn drift_scale(p: (f64, f64), v: (f64, f64), radius: f64, horizon: f64) -> f64 {
+    let (dn, de) = (v.0 * horizon, v.1 * horizon);
+    if (p.0 + dn).hypot(p.1 + de) <= radius {
+        return 1.0;
+    }
+    let a = dn * dn + de * de;
+    let b = 2.0 * (p.0 * dn + p.1 * de);
+    let c = (p.0 * p.0 + p.1 * p.1 - radius * radius).min(0.0);
+    ((-b + (b * b - 4.0 * a * c).sqrt()) / (2.0 * a)).clamp(0.0, 1.0)
 }
 
 /// The policy engine. Holds configuration plus the latest telemetry.
@@ -906,6 +934,7 @@ impl PolicyEngine {
 
         let mut out = *sp;
         let mut clamps = Vec::new();
+        let mut target = None;
 
         if mask.pos {
             let Some(fix) = fix else {
@@ -955,16 +984,20 @@ impl PolicyEngine {
             // Horizontal distance of the target from home.
             let cur = ne_offset(fix.lat_deg, fix.lon_deg, home.lat_deg, home.lon_deg);
             let (x, y) = (sp.x as f64, sp.y as f64);
-            let target_dist = match (f, local, fix.heading_rad) {
-                (frame::LOCAL_NED, Some(l), _) => (cur.0 + x - l.n).hypot(cur.1 + y - l.e),
-                (frame::LOCAL_OFFSET_NED, _, _) => (cur.0 + x).hypot(cur.1 + y),
+            let target_ne = match (f, local, fix.heading_rad) {
+                (frame::LOCAL_NED, Some(l), _) => Some((cur.0 + x - l.n, cur.1 + y - l.e)),
+                (frame::LOCAL_OFFSET_NED, _, _) => Some((cur.0 + x, cur.1 + y)),
                 (_, _, Some(psi)) => {
                     let (n, e) = body_to_ne(x, y, psi);
-                    (cur.0 + n).hypot(cur.1 + e)
+                    Some((cur.0 + n, cur.1 + e))
                 }
+                (_, _, None) => None,
+            };
+            let target_dist = match target_ne {
+                Some((n, e)) => n.hypot(e),
                 // Heading unknown: assume the offset points straight away
                 // from home, which is the worst case.
-                (_, _, None) => cur.0.hypot(cur.1) + x.hypot(y),
+                None => cur.0.hypot(cur.1) + x.hypot(y),
             };
             if target_dist > lim.max_radius_m {
                 return deny(
@@ -975,12 +1008,21 @@ impl PolicyEngine {
                     ),
                 );
             }
+            target = Some(Target {
+                ne: target_ne,
+                dist: target_dist,
+                alt: bounded,
+            });
         }
 
         if mask.vel {
             let v = [sp.vx as f64, sp.vy as f64, sp.vz as f64];
             let before = clamps.len();
-            let limited = self.limit_velocity(v, body, fix, &mut clamps);
+            let mut limited = self.limit_velocity(v, body, fix, &mut clamps);
+            if let Some(t) = &target {
+                let psi = fix.filter(|_| body).and_then(|g| g.heading_rad);
+                limited = self.limit_target_drift(limited, t, psi.unwrap_or(0.0), &mut clamps);
+            }
             if clamps.len() != before {
                 out.vx = limited[0] as f32;
                 out.vy = limited[1] as f32;
@@ -1054,6 +1096,7 @@ impl PolicyEngine {
 
         let mut out = *sp;
         let mut clamps = Vec::new();
+        let mut target = None;
 
         if mask.pos {
             let Some(home) = self.home else {
@@ -1097,12 +1140,20 @@ impl PolicyEngine {
                     ),
                 );
             }
+            target = Some(Target {
+                ne: Some((n, e)),
+                dist: target_dist,
+                alt: bounded,
+            });
         }
 
         if mask.vel {
             let v = [sp.vx as f64, sp.vy as f64, sp.vz as f64];
             let before = clamps.len();
-            let limited = self.limit_velocity(v, false, fix, &mut clamps);
+            let mut limited = self.limit_velocity(v, false, fix, &mut clamps);
+            if let Some(t) = &target {
+                limited = self.limit_target_drift(limited, t, 0.0, &mut clamps);
+            }
             if clamps.len() != before {
                 out.vx = limited[0] as f32;
                 out.vy = limited[1] as f32;
@@ -1256,6 +1307,65 @@ impl PolicyEngine {
         out
     }
 
+    /// Limit the velocity of a setpoint that also carries a position target.
+    /// ArduCopter does not fly to that target and stop: it moves the target
+    /// itself at the velocity until `GUID_TIMEOUT` and then holds wherever the
+    /// target ended up. The look-ahead therefore has to start at the target as
+    /// well as at the vehicle. `psi` rotates body axes to north and east, 0
+    /// for vectors that already are.
+    fn limit_target_drift(
+        &self,
+        v: [f64; 3],
+        target: &Target,
+        psi: f64,
+        clamps: &mut Vec<Clamp>,
+    ) -> [f64; 3] {
+        let lim = &self.cfg.limits;
+        let horizon = lim.velocity_horizon_s;
+        let mut out = v;
+
+        let (limit, room) = if out[2] < 0.0 {
+            ("max_alt_m", lim.max_alt_m - target.alt)
+        } else {
+            ("min_alt_m", target.alt - lim.min_alt_m)
+        };
+        let allowed = (room / horizon).max(0.0);
+        if out[2].abs() > allowed {
+            clamps.push(Clamp {
+                limit,
+                field: "vz",
+                requested: out[2].abs(),
+                applied: allowed,
+            });
+            out[2] = allowed.copysign(out[2]);
+        }
+
+        let speed = out[0].hypot(out[1]);
+        if speed == 0.0 {
+            return out;
+        }
+        let scale = match target.ne {
+            Some(p) => drift_scale(
+                p,
+                body_to_ne(out[0], out[1], psi),
+                lim.max_radius_m,
+                horizon,
+            ),
+            None => ((lim.max_radius_m - target.dist).max(0.0) / (speed * horizon)).min(1.0),
+        };
+        if scale < 1.0 {
+            clamps.push(Clamp {
+                limit: "max_radius_m",
+                field: "vx,vy",
+                requested: speed,
+                applied: speed * scale,
+            });
+            out[0] *= scale;
+            out[1] *= scale;
+        }
+        out
+    }
+
     /// Classify a command without looking at its parameters. Denies commands
     /// on the block list and commands that are not allowlisted.
     pub fn classify_command(&self, command: u16) -> Result<CommandClass, Deny> {
@@ -1366,8 +1476,10 @@ impl PolicyEngine {
                 // A rate of 0 does not mean "do not turn": ArduCopter reads it
                 // as "use the default slew rate" (ATC_SLEW_YAW), which is
                 // normally far above a tight configured limit. Treat it as a
-                // request for the fastest permitted rate.
-                if p[1] == 0.0 || p[1] as f64 > max_deg_s {
+                // request for the fastest permitted rate. The same goes for any
+                // rate ArduCopter's is_positive() takes for zero, which is
+                // everything below FLT_EPSILON rad/s (6.8e-6 deg/s).
+                if p[1] < MIN_YAW_RATE_DEG_S || p[1] as f64 > max_deg_s {
                     let mut out = p;
                     out[1] = max_deg_s as f32;
                     return CommandVerdict::Clamped(
@@ -1450,7 +1562,10 @@ impl PolicyEngine {
                 }
                 if PROTECTED_STREAMS.contains(&(id as u32)) {
                     let interval = p[1];
-                    if !(interval > 0.0 && interval <= PROTECTED_STREAM_MAX_INTERVAL_US) {
+                    // ArduPilot truncates to whole microseconds, and 0 means
+                    // "back to the default rate": 1 Hz for HEARTBEAT, and
+                    // possibly off for the position streams.
+                    if !(1.0..=PROTECTED_STREAM_MAX_INTERVAL_US).contains(&interval) {
                         return d(
                             "protected_stream_interval",
                             format!(
@@ -2360,6 +2475,45 @@ pub(crate) mod tests {
         );
     }
 
+    /// MG-A1: ArduCopter moves the target of a position plus velocity
+    /// setpoint at the velocity for GUID_TIMEOUT, so the target must stay in
+    /// the envelope for the look-ahead too, wherever the vehicle is.
+    #[test]
+    fn mg_a1_position_plus_velocity_cannot_carry_the_target_out() {
+        let radius = test_config().limits.max_radius_m;
+        for hdg in [0, 9000, u16::MAX] {
+            let e = engine_at(0.0, 0.0, 10.0, hdg);
+            let up = e.config().limits.max_alt_m;
+            let t = e.config().limits.velocity_horizon_s;
+            for f in [frame::LOCAL_OFFSET_NED, frame::BODY_OFFSET_NED] {
+                // Ceiling, floor and cylinder edge, each with a velocity that
+                // is harmless when looked at from the vehicle.
+                for (x, z, vx, vz) in [
+                    (0.0, 10.0 - up as f32, 0.0, -2.0),
+                    (0.0, 8.0, 0.0, 1.5),
+                    (radius as f32 - 0.5, 0.0, 5.0, 0.0),
+                ] {
+                    let mut sp = local(0x0DC0, f);
+                    (sp.x, sp.z, sp.vx, sp.vz) = (x, z, vx, vz);
+                    let (m, _) = clamped(e.evaluate_local_setpoint(&sp, 1000));
+                    let alt = 10.0 - (m.z as f64 + t * m.vz as f64);
+                    assert!((1.99..=up + 0.01).contains(&alt), "{f} {alt}");
+                    let end = (m.x as f64 + t * m.vx as f64).hypot(m.y as f64 + t * m.vy as f64);
+                    assert!(end <= radius + 0.01, "{f} {end}");
+                }
+            }
+            let mut sp = global(0x0DC0, frame::GLOBAL_RELATIVE_ALT_INT, 0.0, 0.0, 2.0);
+            sp.vz = 1.5;
+            let (m, c) = clamped(e.evaluate_global_setpoint(&sp, 1000));
+            assert_eq!((m.vz, c[0].limit), (0.0, "min_alt_m"));
+        }
+        // Well inside the envelope nothing changes.
+        let mut sp = local(0x0DC0, frame::LOCAL_OFFSET_NED);
+        (sp.x, sp.vx, sp.vz) = (10.0, 4.0, -1.0);
+        let e = engine_at(0.0, 0.0, 10.0, 0);
+        assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+    }
+
     // ---- commands ----------------------------------------------------------
 
     fn req(command: u16, params: [f32; 7]) -> CommandRequest {
@@ -2617,6 +2771,8 @@ pub(crate) mod tests {
         for msg in [0.0, 32.0, 33.0] {
             assert_eq!(cmd_denied(interval(msg, -1.0)), "protected_stream_interval");
             assert_eq!(cmd_denied(interval(msg, 0.0)), "protected_stream_interval");
+            // MG-A3: truncated to 0 by the autopilot.
+            assert_eq!(cmd_denied(interval(msg, 0.99)), "protected_stream_interval");
             assert_eq!(
                 cmd_denied(interval(msg, 2_000_000.0)),
                 "protected_stream_interval"
@@ -2745,6 +2901,16 @@ pub(crate) mod tests {
                 assert_eq!(c[0].requested, 0.0);
             }
             other => panic!("{other:?}"),
+        }
+        // MG-A2: ArduCopter reads a rate this small as 0 as well.
+        for tiny in [f32::from_bits(1), f32::MIN_POSITIVE, 1e-6, 6.8e-6] {
+            let p = [180.0, tiny, 1.0, 1.0, 0.0, 0.0, 0.0];
+            match e.evaluate_command(&req(cmd::CONDITION_YAW, p), 0) {
+                CommandVerdict::Clamped(out, _) => {
+                    assert!((out[1] as f64 - 0.2f64.to_degrees()).abs() < 1e-3)
+                }
+                other => panic!("{tiny:e}: {other:?}"),
+            }
         }
         // Negative and non-finite rates stay refused.
         for bad in [-1.0, f32::NAN, f32::INFINITY] {

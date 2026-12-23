@@ -421,6 +421,43 @@ impl Parser {
     }
 }
 
+/// Candidates with a plausible header that [`hides_frame`] checksums before it
+/// gives up. Ordinary payloads contain none; the bound keeps a crafted one cheap.
+const MAX_HIDDEN_CANDIDATES: usize = 16;
+
+/// True when sending `raw` right after `tail` would put a second valid frame on
+/// the wire: one that starts inside `raw`, or inside `tail` and ends in `raw`.
+///
+/// A receiver that loses a few bytes (a UART overrun) resumes its hunt for a
+/// start marker in the middle of a frame. If the payload there holds a complete
+/// frame, the receiver acts on it although no policy ever saw it.
+pub fn hides_frame(tail: &[u8], raw: &[u8]) -> bool {
+    let bytes = [tail, raw].concat();
+    let mut checked = 0;
+    for start in 0..bytes.len() {
+        if start == tail.len() {
+            continue;
+        }
+        let outcome = match bytes[start] {
+            STX_V2 => Parser::try_v2(&bytes[start..]),
+            STX_V1 => Parser::try_v1(&bytes[start..]),
+            _ => continue,
+        };
+        match outcome {
+            // Frames that end within `tail` were judged when they were sent.
+            Candidate::Frame(f) if f.verified && start + f.raw.len() > tail.len() => return true,
+            Candidate::Reject { crc_error: true } => {
+                checked += 1;
+                if checked > MAX_HIDDEN_CANDIDATES {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 enum Candidate {
     NeedMore,
     Reject { crc_error: bool },

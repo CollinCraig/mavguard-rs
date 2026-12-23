@@ -36,7 +36,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::mpsc;
-use tokio::time::{sleep, Instant};
+use tokio::time::{sleep, timeout, Instant};
 
 /// Default UART speed (Pixhawk TELEM2 high-rate companion link).
 pub const DEFAULT_BAUD: u32 = 921_600;
@@ -44,6 +44,11 @@ pub const DEFAULT_BAUD: u32 = 921_600;
 pub const MAX_PEERS: usize = 8;
 /// UDP peers idle for longer than this are forgotten.
 pub const UDP_PEER_IDLE: Duration = Duration::from_secs(30);
+
+/// With [`MAX_PEERS`] UDP peers known, a new one may replace only a peer that
+/// has been silent for this long. Otherwise a sender that rotates its source
+/// port would evict an active companion and its parse-budget reserve.
+const UDP_EVICT_IDLE: Duration = Duration::from_secs(2);
 
 const READ_BUF: usize = 4096;
 const CLIENT_QUEUE: usize = 512;
@@ -562,6 +567,10 @@ async fn serial_task(path: String, baud: u32, link: LinkId, events: EventTx, mut
     }
 }
 
+/// Longest time one write to a TCP companion may block. A client that has
+/// stopped reading for this long is disconnected.
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
+
 async fn tcp_client_io(
     stream: TcpStream,
     peer: PeerId,
@@ -585,8 +594,12 @@ async fn tcp_client_io(
             },
             m = rx.recv() => match m {
                 Some(bytes) => {
-                    if let Err(e) = wr.write_all(&bytes).await {
-                        break format!("write error: {e}");
+                    // Without the limit this task would wait for ever for a
+                    // client that does not read, holding its socket open.
+                    match timeout(CLIENT_WRITE_TIMEOUT, wr.write_all(&bytes)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => break format!("write error: {e}"),
+                        Err(_) => break "dropped: client too slow".to_string(),
                     }
                 }
                 // The listener dropped this client (queue overflow).
@@ -694,7 +707,13 @@ async fn udp_task(
                 };
                 let now = Instant::now();
                 let accepted = match mode {
-                    UdpPeers::Many => true,
+                    UdpPeers::Many => {
+                        peers.len() < MAX_PEERS
+                            || peers.contains_key(&from)
+                            || peers
+                                .values()
+                                .any(|p| now.duration_since(p.last_seen) >= UDP_EVICT_IDLE)
+                    }
                     UdpPeers::Fixed(f) => f == from,
                     // One peer only: it must match the configured address,
                     // and once a sender is pinned nobody else is accepted,

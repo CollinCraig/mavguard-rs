@@ -16,7 +16,7 @@
 //!   message id on the passthrough list.
 
 use crate::audit::{AuditSink, Coalescer, Event, Kind, Origin, Tail};
-use crate::mavlink_v2::{encode, msg_name, Frame, Header, Version};
+use crate::mavlink_v2::{encode, hides_frame, msg_name, Frame, Header, Version, MAX_FRAME_LEN};
 use crate::messages::{
     id, mav_result, severity, type_mask, CommandAck, CommandInt, CommandLong, GlobalPositionInt,
     Heartbeat, HomePosition, LocalPositionNed, ParamSet, SetPositionTargetGlobalInt,
@@ -25,7 +25,7 @@ use crate::messages::{
 };
 use crate::policy::{
     cmd, command_name, Clamp, CommandClass, CommandRequest, CommandVerdict, Deny, Home, HomeSource,
-    PolicyConfig, PolicyEngine, Verdict,
+    PolicyConfig, PolicyEngine, Verdict, PROTECTED_STREAMS,
 };
 use crate::supervisor::{Action, Event as SupEvent, State, Supervisor, SupervisorConfig};
 use crate::transport::PeerId;
@@ -152,6 +152,8 @@ pub struct Guard {
     coalescer: Coalescer,
     seq_fc: u8,
     seq_companion: u8,
+    command_records: usize,
+    command_records_since_ms: u64,
     stats: Stats,
     next_stream_request_ms: u64,
     next_home_request_ms: u64,
@@ -162,6 +164,10 @@ pub struct Guard {
     param_keys: Vec<u32>,
     param_keys_since_ms: u64,
     withheld_heartbeats: Vec<(u8, u8)>,
+    /// Last bytes forwarded from companions, for [`hides_frame`].
+    fc_tail: Vec<u8>,
+    /// When a companion last changed each of [`PROTECTED_STREAMS`].
+    protected_interval_ms: [Option<u64>; PROTECTED_STREAMS.len()],
 }
 
 const STREAM_REFRESH_MS: u64 = 10_000;
@@ -189,9 +195,17 @@ const CLASS_PARAM_OVERFLOW: u32 = u32::MAX - 2;
 /// within one coalescing window. Far more than a tool that was refused a few
 /// writes needs, and a hard bound on what a sweep over names can cost.
 const PARAM_KEYS_PER_WINDOW: usize = 16;
+/// Forwarded control commands that get their own audit record within one
+/// coalescing window. More are folded per command, so that a flood of allowed
+/// commands cannot push watchdog and override records out of the ring.
+const COMMAND_RECORDS_PER_WINDOW: usize = 16;
 /// Companion identities whose withheld heartbeat gets its own audit record.
 /// Bounds what a sweep over identities can cost.
 const WITHHELD_HEARTBEAT_IDENTITIES: usize = 16;
+/// Shortest time between two companion requests that change the interval of the
+/// same protected stream. ArduPilot restarts the interval on every request, so
+/// a request repeated faster than the stream itself stops it for good.
+const PROTECTED_INTERVAL_SPACING_MS: u64 = 5_000;
 
 impl Guard {
     /// Create the core. `now_ms` is the monotonic start time.
@@ -208,6 +222,8 @@ impl Guard {
             coalescer,
             seq_fc: 0,
             seq_companion: 0,
+            command_records: 0,
+            command_records_since_ms: now_ms,
             stats: Stats::default(),
             next_stream_request_ms: now_ms,
             next_home_request_ms: now_ms,
@@ -218,6 +234,8 @@ impl Guard {
             param_keys: Vec::new(),
             param_keys_since_ms: now_ms,
             withheld_heartbeats: Vec::new(),
+            fc_tail: Vec::new(),
+            protected_interval_ms: [None; PROTECTED_STREAMS.len()],
         }
     }
 
@@ -426,10 +444,15 @@ impl Guard {
     ) {
         self.stats.clamped += 1;
         let limit = clamps.first().map_or("clamped", |c| c.limit);
-        let suppressed = if coalesce {
+        let class = if coalesce {
+            Some(frame.msgid)
+        } else {
+            command.and_then(|c| self.control_record_class(c, now_ms))
+        };
+        let suppressed = if let Some(class) = class {
             match self.coalescer.admit_from(
                 Kind::Clamped,
-                frame.msgid,
+                class,
                 limit,
                 now_ms,
                 Self::origin(frame, command),
@@ -469,6 +492,18 @@ impl Guard {
             .with_suppressed(suppressed)
             .with("detail", detail);
         self.audit.record(ev);
+    }
+
+    /// Coalescer class for a forwarded control command, or `None` while it may
+    /// have a record of its own.
+    fn control_record_class(&mut self, command: u16, now_ms: u64) -> Option<u32> {
+        if now_ms.saturating_sub(self.command_records_since_ms) >= self.cfg.coalesce_window_ms {
+            self.command_records = 0;
+            self.command_records_since_ms = now_ms;
+        }
+        self.command_records += 1;
+        (self.command_records > COMMAND_RECORDS_PER_WINDOW)
+            .then_some(CLASS_COMMAND_BASE + command as u32)
     }
 
     /// Coalescer class for a denied PARAM_SET of `name`.
@@ -639,6 +674,19 @@ impl Guard {
 
     /// Handle one frame received from the flight controller.
     pub fn on_fc_frame(&mut self, frame: Frame, now_ms: u64, out: &mut Vec<Output>) {
+        self.on_fc_frame_queued(frame, now_ms, false, out);
+    }
+
+    /// Like [`Guard::on_fc_frame`]. `superseded` is true when newer flight
+    /// controller data has already been received, see
+    /// [`Supervisor::on_vehicle_heartbeat_queued`].
+    pub fn on_fc_frame_queued(
+        &mut self,
+        frame: Frame,
+        now_ms: u64,
+        superseded: bool,
+        out: &mut Vec<Output>,
+    ) {
         self.stats.fc_frames += 1;
         let mut forward = true;
         let mut actions = Vec::new();
@@ -647,11 +695,12 @@ impl Guard {
             match frame.msgid {
                 id::HEARTBEAT => {
                     let hb = Heartbeat::decode(&p);
-                    actions = self.supervisor.on_vehicle_heartbeat(
+                    actions = self.supervisor.on_vehicle_heartbeat_queued(
                         frame.sysid,
                         frame.compid,
                         &hb,
                         now_ms,
+                        superseded,
                     );
                 }
                 id::GLOBAL_POSITION_INT => {
@@ -740,6 +789,35 @@ impl Guard {
         now_ms: u64,
         out: &mut Vec<Output>,
     ) {
+        let first = out.len();
+        self.route_companion_frame(peer, frame, now_ms, out);
+        for o in &out[first..] {
+            if let Output::ToFc(bytes) = o {
+                self.fc_tail.extend_from_slice(bytes);
+            }
+        }
+        let excess = self.fc_tail.len().saturating_sub(MAX_FRAME_LEN);
+        self.fc_tail.drain(..excess);
+    }
+
+    /// Rebuild a clamped frame. `None` when that is impossible or when the
+    /// changed bytes would complete a hidden frame.
+    fn rebuild(
+        &self,
+        frame: &Frame,
+        known_len: usize,
+        write: impl FnOnce(&mut [u8]),
+    ) -> Option<Vec<u8>> {
+        reencode(frame, known_len, write).filter(|b| !hides_frame(&self.fc_tail, b))
+    }
+
+    fn route_companion_frame(
+        &mut self,
+        peer: PeerId,
+        frame: Frame,
+        now_ms: u64,
+        out: &mut Vec<Output>,
+    ) {
         self.stats.companion_frames += 1;
         if !frame.verified {
             self.deny_silent(
@@ -764,6 +842,15 @@ impl Guard {
                 &frame,
                 "spoofed_guard_identity",
                 "companion frame uses the guard system and component id",
+                now_ms,
+            );
+            return;
+        }
+        if hides_frame(&self.fc_tail, &frame.raw) {
+            self.deny_silent(
+                &frame,
+                "embedded_frame",
+                "payload contains a complete MAVLink frame that a receiver could decode after losing bytes",
                 now_ms,
             );
             return;
@@ -824,7 +911,7 @@ impl Guard {
                 out.push(Output::ToFc(frame.raw));
             }
             Verdict::Clamped(msg, clamps) => {
-                match reencode(&frame, SetPositionTargetLocalNed::LEN, |p| msg.write(p)) {
+                match self.rebuild(&frame, SetPositionTargetLocalNed::LEN, |p| msg.write(p)) {
                     Some(bytes) => {
                         self.audit_clamped(&frame, &clamps, true, None, now_ms);
                         out.push(Output::ToFc(bytes));
@@ -859,7 +946,7 @@ impl Guard {
                 out.push(Output::ToFc(frame.raw));
             }
             Verdict::Clamped(msg, clamps) => {
-                match reencode(&frame, SetPositionTargetGlobalInt::LEN, |p| msg.write(p)) {
+                match self.rebuild(&frame, SetPositionTargetGlobalInt::LEN, |p| msg.write(p)) {
                     Some(bytes) => {
                         self.audit_clamped(&frame, &clamps, true, None, now_ms);
                         out.push(Output::ToFc(bytes));
@@ -941,22 +1028,51 @@ impl Guard {
                 return;
             }
         }
-        let coalesce_class =
-            (class == CommandClass::Telemetry).then_some(CLASS_COMMAND_BASE + command as u32);
+        if command == cmd::SET_MESSAGE_INTERVAL {
+            let stream = PROTECTED_STREAMS
+                .iter()
+                .position(|id| *id as f32 == req.params[0]);
+            // Requests the policy refuses never reach the autopilot, so they
+            // do not count.
+            if let (Some(i), CommandVerdict::Allow) =
+                (stream, self.policy.evaluate_command(&req, now_ms))
+            {
+                let last = self.protected_interval_ms[i];
+                if last.is_some_and(|t| now_ms.saturating_sub(t) < PROTECTED_INTERVAL_SPACING_MS) {
+                    self.deny_command(
+                        peer,
+                        &frame,
+                        command,
+                        target,
+                        "protected_stream_repeat",
+                        "repeating this request would keep the stream from being sent",
+                        now_ms,
+                        out,
+                    );
+                    return;
+                }
+                self.protected_interval_ms[i] = Some(now_ms);
+            }
+        }
         match self.policy.evaluate_command(&req, now_ms) {
             CommandVerdict::Allow => {
+                let coalesce_class = if class == CommandClass::Telemetry {
+                    Some(CLASS_COMMAND_BASE + command as u32)
+                } else {
+                    self.control_record_class(command, now_ms)
+                };
                 self.audit_allowed(&frame, coalesce_class, Some(command), now_ms);
                 out.push(Output::ToFc(frame.raw));
             }
             CommandVerdict::Clamped(params, clamps) => {
                 let bytes = if long {
-                    reencode(&frame, CommandLong::LEN, |buf| {
+                    self.rebuild(&frame, CommandLong::LEN, |buf| {
                         let mut c = CommandLong::decode(&p);
                         c.params = params;
                         c.write(buf);
                     })
                 } else {
-                    reencode(&frame, CommandInt::LEN, |buf| {
+                    self.rebuild(&frame, CommandInt::LEN, |buf| {
                         // x and y are integers on the wire and are never
                         // modified by policy: only the float fields change.
                         let mut c = CommandInt::decode(&p);
@@ -1855,6 +1971,37 @@ pub(crate) mod tests {
         let fwd = to_fc(&r.companion(id::COMMAND_INT, &c.encode()));
         let got = CommandInt::decode(&fwd[0].payload_padded());
         assert_eq!(got, CommandInt { z: 30.0, ..c });
+    }
+
+    /// MG-A3: ArduPilot restarts a stream's interval on every request, so
+    /// even a permitted interval must not be repeated faster than the stream.
+    #[test]
+    fn mg_a3_protected_interval_requests_cannot_be_repeated_quickly() {
+        let mut r = Rig::flying();
+        let req = |msg: f32, us: f32| command_long(511, [msg, us, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(to_fc(&r.companion(id::COMMAND_LONG, &req(0.0, 0.5))).is_empty());
+        assert_eq!(
+            to_fc(&r.companion(id::COMMAND_LONG, &req(0.0, 2e5))).len(),
+            1
+        );
+        let out = r.companion(id::COMMAND_LONG, &req(0.0, 2e5));
+        expect_denied_ack(&out, 511);
+        // Other streams are counted separately or not at all.
+        assert_eq!(
+            to_fc(&r.companion(id::COMMAND_LONG, &req(33.0, 1e5))).len(),
+            1
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                to_fc(&r.companion(id::COMMAND_LONG, &req(30.0, 1e5))).len(),
+                1
+            );
+        }
+        r.now += PROTECTED_INTERVAL_SPACING_MS;
+        assert_eq!(
+            to_fc(&r.companion(id::COMMAND_LONG, &req(0.0, 2e5))).len(),
+            1
+        );
     }
 
     #[test]
