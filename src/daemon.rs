@@ -257,12 +257,15 @@ impl Daemon {
             let now = self.now_ms();
             if now.saturating_sub(self.last_tick_ms) >= TICK_MS {
                 self.last_tick_ms = now;
+                // The batch above is bounded, so newer telemetry may wait.
+                self.note_fc_backlog(now);
                 self.guard.on_tick(now, &mut out);
             }
             self.dispatch(&mut out);
         }
         let now = self.now_ms();
         self.guard.flush_audit(now);
+        crate::log::flush();
         let stats = self.guard.stats();
         let fc = self.fc_parser.stats();
         self.guard.system_event(
@@ -286,9 +289,17 @@ impl Daemon {
                 "fc_tx_dropped": self.fc_tx_dropped,
                 "fc_urgent_dropped": self.fc_urgent_dropped,
                 "companion_tx_dropped": self.companion_tx_dropped,
+                "log_lines_lost": crate::log::unwritten(),
             }),
         );
         stats
+    }
+
+    /// Tell the watchdog whether vehicle telemetry is still queued: the mode
+    /// it would act on may then be out of date.
+    fn note_fc_backlog(&mut self, now: u64) {
+        let pending = !self.fc_events.is_empty();
+        self.guard.set_fc_backlog(pending, now);
     }
 
     /// Record a companion connect or disconnect, at most
@@ -419,6 +430,8 @@ impl Daemon {
                 if take == 0 {
                     return;
                 }
+                // A companion heartbeat evaluates the watchdog too.
+                self.note_fc_backlog(now);
                 let parser = self.parsers.entry(peer).or_default();
                 parser.push(&bytes[..take]);
                 while let Some(frame) = parser.next_frame() {
@@ -525,6 +538,88 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audit::{Kind, MemorySink};
+    use crate::mavlink_v2::{encode, Header};
+    use crate::messages::{id, Heartbeat};
+
+    /// One received chunk that holds one heartbeat.
+    fn heartbeat(sysid: u8, compid: u8, mode: u32, autopilot: u8) -> LinkEvent {
+        let hb = Heartbeat {
+            custom_mode: mode,
+            mav_type: if autopilot == 3 { 2 } else { 18 },
+            autopilot,
+            base_mode: 0xd1,
+            system_status: 4,
+            mavlink_version: 3,
+        };
+        LinkEvent::Data {
+            peer: 1,
+            bytes: encode(Header::v2(0, sysid, compid), id::HEARTBEAT, &hb.encode()).unwrap(),
+        }
+    }
+
+    /// A daemon whose flight controller queue the test fills by hand.
+    async fn daemon(
+        retry_interval_ms: u64,
+    ) -> (Daemon, mpsc::Sender<(LinkId, LinkEvent)>, MemorySink) {
+        let text = include_str!("../config/x500_v2.toml")
+            .replace("serial:///dev/ttyAMA0:921600", "udpout://127.0.0.1:9")
+            .replace("127.0.0.1:5770", "127.0.0.1:0")
+            .replace("127.0.0.1:14550", "127.0.0.1:0");
+        let mut cfg = Config::from_toml(&text).unwrap();
+        cfg.guard.supervisor.retry_interval_ms = retry_interval_ms;
+        let sink = MemorySink::new();
+        let mut d = Daemon::bind(&cfg, Box::new(sink.clone())).await.unwrap();
+        let (tx, rx) = mpsc::channel(FC_EVENT_QUEUE);
+        d.fc_events = rx;
+        d.fc_peer = Some(1);
+        (d, tx, sink)
+    }
+
+    fn trips(sink: &MemorySink) -> usize {
+        let events = sink.events();
+        events
+            .iter()
+            .filter(|e| e.kind == Kind::WatchdogTrip)
+            .count()
+    }
+
+    /// The backlog of a stall is longer than one batch, and the tick is due
+    /// after the first batch. The pilot's switch is in the part still queued.
+    #[tokio::test]
+    async fn tick_between_batches_does_not_act_on_an_outdated_mode() {
+        for (last_mode, expected) in [(4, 1), (0, 0)] {
+            let (d, tx, sink) = daemon(1000).await;
+            // No companion was ever heard, so it is stale once this passes.
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            for _ in 0..EVENT_BATCH * 2 {
+                tx.try_send((FC_LINK, heartbeat(1, 1, 4, 3))).unwrap();
+            }
+            tx.try_send((FC_LINK, heartbeat(1, 1, last_mode, 3)))
+                .unwrap();
+            d.run(tokio::time::sleep(Duration::from_millis(100))).await;
+            assert_eq!(trips(&sink), expected, "last mode {last_mode}");
+        }
+    }
+
+    /// The same through a companion heartbeat, which evaluates the watchdog.
+    #[tokio::test]
+    async fn companion_heartbeat_does_not_act_on_an_outdated_mode() {
+        for (queued, expected) in [(false, 2), (true, 1)] {
+            let (mut d, tx, sink) = daemon(20).await;
+            let mut out = Vec::new();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            d.on_link_event(FC_LINK, heartbeat(1, 1, 4, 3), &mut out);
+            assert_eq!(trips(&sink), 1, "control: tripped");
+            // A retry is due. In the second case a newer mode is waiting.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            if queued {
+                tx.try_send((FC_LINK, heartbeat(1, 1, 0, 3))).unwrap();
+            }
+            d.on_link_event(1, heartbeat(1, 191, 0, 8), &mut out);
+            assert_eq!(trips(&sink), expected, "queued {queued}");
+        }
+    }
 
     #[test]
     fn budget_windows_cap_a_flooding_peer() {

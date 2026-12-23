@@ -106,3 +106,55 @@ fn closed_stderr_does_not_kill_the_guard() {
         "VULNERABLE: a log line to a closed stderr killed the guard"
     );
 }
+
+/// Runs in a child process whose stderr has no reader, see the next test.
+#[tokio::test]
+async fn child_logs_to_a_closed_stderr() {
+    if std::env::var_os("MGB8_CHILD").is_none() {
+        return;
+    }
+    // The parent has dropped its end of the pipe before it writes this line.
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+    mavguard::log::init(mavguard::log::Level::Info);
+    let text = include_str!("../config/x500_v2.toml")
+        .replace("serial:///dev/ttyAMA0:921600", "udpout://127.0.0.1:9")
+        .replace("127.0.0.1:5770", "127.0.0.1:0")
+        .replace("127.0.0.1:14550", "127.0.0.1:0");
+    let cfg = mavguard::config::Config::from_toml(&text).unwrap();
+    let sink = mavguard::audit::MemorySink::new();
+    let daemon = mavguard::daemon::Daemon::bind(&cfg, Box::new(sink.clone()))
+        .await
+        .unwrap();
+    for i in 0..7 {
+        mavguard::log::warn(&format!("line {i}"));
+    }
+    mavguard::log::debug("below the level: not a lost line");
+    daemon.run(async {}).await;
+    let last = sink.events().pop().unwrap();
+    println!("SHUTDOWN {}", last.detail["log_lines_lost"]);
+}
+
+#[test]
+fn lines_lost_to_a_closed_stderr_are_counted() {
+    use std::io::Write;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_logs_to_a_closed_stderr", "--nocapture"])
+        .env("MGB8_CHILD", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stderr.take());
+    child.stdin.take().unwrap().write_all(b"go\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&output.stdout);
+    let lost: u64 = text
+        .split("SHUTDOWN ")
+        .nth(1)
+        .and_then(|t| t.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("no count in {text}"));
+    // Every line was lost: the seven and any the daemon logged itself.
+    assert!(lost >= 7, "{lost} of at least 7 lost lines counted");
+}

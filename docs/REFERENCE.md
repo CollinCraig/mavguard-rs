@@ -279,7 +279,12 @@ GUIDED, the guard:
    setpoint goes out, announced as `WATCHDOG TRIP -> stop, mode held` and
    audited with `mode_sent: false`. The next heartbeat either still shows
    GUIDED, and the mode command goes out at once, or shows another mode, and
-   the trip sends no mode command at all. The guard then
+   the trip sends no mode command at all. While autopilot data that the guard
+   has already received still waits in its queue, as after a link stall, the
+   mode in view may be out of date: the watchdog then neither trips, retries
+   nor restores control until the queue is empty. If the queue never empties
+   for longer than `vehicle_state_timeout_ms`, the view counts as stale: a trip
+   sends the setpoint and holds the mode command. The guard then
    repeats both every `retry_interval_ms` until the autopilot reports the new
    mode. A command counts as refused when an autopilot heartbeat from at
    least half a retry interval later still reports GUIDED (ArduCopter
@@ -481,8 +486,12 @@ Exit status: 0 clean shutdown or successful --check, 1 runtime failure,
 
 Operational logs go to stderr (with journald priority prefixes under
 systemd). They are written by a separate thread behind a queue of 1024 lines: a
-stderr that is slow, blocked or closed costs log lines, which are counted, and
-never holds up frames. Decisions go to the audit ring. `SIGTERM` and `SIGINT` shut down
+stderr that is slow, blocked or closed by its reader costs log lines and never
+holds up frames. A line is counted as lost when the queue is full or its write
+fails. The count is printed once a write succeeds again, and the total,
+including lines still queued, is `log_lines_lost` in the shutdown record of the
+audit ring. A guard started without any stderr discards its lines uncounted.
+Decisions go to the audit ring. `SIGTERM` and `SIGINT` shut down
 cleanly and flush the ring.
 
 ## Configuration

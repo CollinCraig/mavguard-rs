@@ -1360,6 +1360,13 @@ impl Guard {
         }
     }
 
+    /// Say whether flight controller data is still waiting to be processed,
+    /// see [`Supervisor::set_vehicle_backlog`]. Call it before
+    /// [`Guard::on_tick`] and [`Guard::on_companion_frame`].
+    pub fn set_fc_backlog(&mut self, pending: bool, now_ms: u64) {
+        self.supervisor.set_vehicle_backlog(pending, now_ms);
+    }
+
     /// Advance time: run the watchdog and the guard's own periodic traffic.
     pub fn on_tick(&mut self, now_ms: u64, out: &mut Vec<Output>) {
         let actions = self.supervisor.tick(now_ms);

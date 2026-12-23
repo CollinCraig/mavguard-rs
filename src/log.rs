@@ -5,8 +5,10 @@
 //! process runs under the journal so that `journalctl -p` filtering works.
 //!
 //! After [`init`] a dedicated thread does the writing, behind a bounded queue.
-//! A stderr that nobody drains, or that has been closed, costs log lines and
-//! never blocks or ends the task that forwards frames.
+//! A stderr that nobody drains, or whose reader has gone away, costs log lines
+//! and never blocks or ends the task that forwards frames. Every lost line is
+//! counted: the count goes to stderr once a write succeeds again, and
+//! [`unwritten`] has the total for the shutdown record of the audit ring.
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -30,7 +32,10 @@ pub enum Level {
 static LEVEL: AtomicU8 = AtomicU8::new(Level::Info as u8);
 static JOURNAL: AtomicBool = AtomicBool::new(false);
 static WRITER: OnceLock<SyncSender<Msg>> = OnceLock::new();
-static DROPPED: AtomicU64 = AtomicU64::new(0);
+/// Lines that never reached stderr: the queue was full or the write failed.
+static LOST: AtomicU64 = AtomicU64::new(0);
+/// Lines handed to the writer thread that it has not dealt with yet.
+static QUEUED: AtomicU64 = AtomicU64::new(0);
 
 /// Log lines that may wait for a slow stderr.
 const QUEUE: usize = 1024;
@@ -40,9 +45,23 @@ enum Msg {
     Flush(SyncSender<()>),
 }
 
-/// Write one line. Unlike `eprintln!` this does not panic when it fails.
-fn write_line(line: &str) {
-    let _ = writeln!(std::io::stderr(), "{line}");
+/// Write one line and return whether that worked. Unlike `eprintln!` this does
+/// not panic when it fails.
+fn write_line(line: &str) -> bool {
+    writeln!(std::io::stderr(), "{line}").is_ok()
+}
+
+/// Write one log line, or count it as lost.
+fn write_or_count(line: &str) {
+    if !write_line(line) {
+        LOST.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Lines logged so far that have not reached stderr: the lost ones and the
+/// ones that still wait in the queue. Exact after [`flush`].
+pub fn unwritten() -> u64 {
+    LOST.load(Ordering::Relaxed) + QUEUED.load(Ordering::Relaxed)
 }
 
 /// Parse a level name.
@@ -70,13 +89,21 @@ pub fn init(level: Level) {
     let spawned = std::thread::Builder::new()
         .name("mavguard-log".into())
         .spawn(move || {
+            let mut reported = 0;
             for msg in rx {
                 match msg {
                     Msg::Line(line) => {
-                        write_line(&line);
-                        let lost = DROPPED.swap(0, Ordering::Relaxed);
-                        if lost > 0 {
-                            write_line(&format!("{lost} log lines dropped, stderr is too slow"));
+                        write_or_count(&line);
+                        QUEUED.fetch_sub(1, Ordering::Relaxed);
+                        // Lines stay unreported until a report gets through.
+                        let lost = LOST.load(Ordering::Relaxed);
+                        if lost > reported
+                            && write_line(&format!(
+                                "{} log lines lost, stderr was too slow or closed",
+                                lost - reported
+                            ))
+                        {
+                            reported = lost;
                         }
                     }
                     Msg::Flush(done) => {
@@ -124,11 +151,15 @@ fn emit(level: Level, msg: &str) {
     };
     match WRITER.get() {
         Some(tx) => {
+            // Counted first, so that the writer never takes off a line that
+            // was not added yet.
+            QUEUED.fetch_add(1, Ordering::Relaxed);
             if tx.try_send(Msg::Line(line)).is_err() {
-                DROPPED.fetch_add(1, Ordering::Relaxed);
+                QUEUED.fetch_sub(1, Ordering::Relaxed);
+                LOST.fetch_add(1, Ordering::Relaxed);
             }
         }
-        None => write_line(&line),
+        None => write_or_count(&line),
     }
 }
 
