@@ -345,6 +345,14 @@ pub fn is_never_passthrough(msgid: u32) -> bool {
 pub const PROTECTED_STREAMS: &[u32] = &[0, 32, 33];
 /// Longest interval a companion may request for a protected stream.
 pub const PROTECTED_STREAM_MAX_INTERVAL_US: f32 = 500_000.0;
+/// Shortest interval a companion may request for a protected stream. The
+/// autopilot truncates the float to an integer, so anything below 1 arrives
+/// as 0, which means "reset to the default rate" and can be slow or off.
+const PROTECTED_STREAM_MIN_INTERVAL_US: f32 = 1.0;
+/// Largest message id MAVLink 2 can carry (24 bits). An id above it cannot
+/// name a message, and converting one past 2^32 wraps to a real id on some
+/// autopilot targets.
+const MAX_MSG_ID: f32 = 16_777_215.0;
 
 /// Messages forwarded from companion to flight controller without inspection
 /// when no explicit list is configured. All are read-only requests or protocol
@@ -360,8 +368,11 @@ pub const DEFAULT_PASSTHROUGH: &[u32] = &[
     111, // TIMESYNC
 ];
 
-/// CONDITION_YAW rates below this are treated as 0. Far above the threshold
-/// at which ArduCopter does so, and slower than one turn in four days.
+/// `CONDITION_YAW` rates below this, in deg/s, are treated as 0. ArduCopter
+/// tests the rate, in rad/s or deg/s depending on the version, against
+/// `FLT_EPSILON` (1.2e-7) and falls back to its default slew rate below it.
+/// That is 6.9e-6 deg/s at most. The limit here is far above that, and slower
+/// than one turn in four days, so no real request is affected.
 const MIN_YAW_RATE_DEG_S: f32 = 1e-3;
 
 /// Name of a MAV_CMD the policy knows about.
@@ -1557,7 +1568,7 @@ impl PolicyEngine {
             }
             cmd::SET_MESSAGE_INTERVAL => {
                 let id = p[0];
-                if !id.is_finite() || id < 0.0 || id.fract() != 0.0 {
+                if !(0.0..=MAX_MSG_ID).contains(&id) || id.fract() != 0.0 {
                     return d("invalid_message_id", format!("param1 {id}"));
                 }
                 if PROTECTED_STREAMS.contains(&(id as u32)) {
@@ -1565,7 +1576,9 @@ impl PolicyEngine {
                     // ArduPilot truncates to whole microseconds, and 0 means
                     // "back to the default rate": 1 Hz for HEARTBEAT, and
                     // possibly off for the position streams.
-                    if !(1.0..=PROTECTED_STREAM_MAX_INTERVAL_US).contains(&interval) {
+                    if !(PROTECTED_STREAM_MIN_INTERVAL_US..=PROTECTED_STREAM_MAX_INTERVAL_US)
+                        .contains(&interval)
+                    {
                         return d(
                             "protected_stream_interval",
                             format!(
@@ -2781,7 +2794,17 @@ pub(crate) mod tests {
                 cmd_denied(interval(msg, f32::NAN)),
                 "protected_stream_interval"
             );
+            // The autopilot truncates to an integer: these arrive as 0,
+            // "reset to the default rate".
+            for us in [f32::from_bits(1), 0.5, 0.999] {
+                assert_eq!(cmd_denied(interval(msg, us)), "protected_stream_interval");
+            }
             assert_eq!(interval(msg, 100_000.0), CommandVerdict::Allow);
+        }
+        // 2^32 wraps to message 0, the autopilot HEARTBEAT, on targets whose
+        // float conversion keeps the low 32 bits.
+        for id in [16_777_216.0, 4_294_967_296.0, f32::MAX] {
+            assert_eq!(cmd_denied(interval(id, -1.0)), "invalid_message_id");
         }
         // Other streams are the companion's to manage.
         assert_eq!(interval(30.0, -1.0), CommandVerdict::Allow);
@@ -2912,6 +2935,28 @@ pub(crate) mod tests {
                 other => panic!("{tiny:e}: {other:?}"),
             }
         }
+        // ArduCopter compares against FLT_EPSILON, not against 0, so a tiny
+        // positive rate selects the default slew rate as well.
+        for tiny in [
+            f32::from_bits(1),
+            f32::MIN_POSITIVE,
+            f32::EPSILON,
+            f32::EPSILON.to_degrees(),
+        ] {
+            let p = [180.0, tiny, 1.0, 1.0, 0.0, 0.0, 0.0];
+            match e.evaluate_command(&req(cmd::CONDITION_YAW, p), 0) {
+                CommandVerdict::Clamped(out, _) => {
+                    assert!((out[1] as f64 - 0.2f64.to_degrees()).abs() < 1e-3);
+                }
+                other => panic!("rate {tiny:e}: {other:?}"),
+            }
+        }
+        // A slow but real rate is still the companion's choice.
+        let p = [180.0, 0.01, 1.0, 1.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            e.evaluate_command(&req(cmd::CONDITION_YAW, p), 0),
+            CommandVerdict::Allow
+        );
         // Negative and non-finite rates stay refused.
         for bad in [-1.0, f32::NAN, f32::INFINITY] {
             let p = [90.0, bad, 1.0, 0.0, 0.0, 0.0, 0.0];
