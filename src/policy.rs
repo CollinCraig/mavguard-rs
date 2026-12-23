@@ -883,13 +883,15 @@ impl PolicyEngine {
         }
     }
 
-    /// Forget the pair, and pair nothing before the next global fix. Call it
-    /// when home may have moved: the relative altitude in a pair counts from
-    /// the home of its time, and would shift every LOCAL_NED target judged
-    /// with it by as much as home moved. The autopilot sends its messages in
-    /// order, so a fix that follows the change counts from the new home.
+    /// Forget the pair, and pair nothing before both a global and a local fix
+    /// have arrived anew. Call it when home may have moved: the relative
+    /// altitude in a pair counts from the home of its time, and would shift
+    /// every LOCAL_NED target judged with it by as much as home moved. The
+    /// autopilot sends its messages in order, so a fix that follows the change
+    /// counts from the new home.
     pub fn require_new_pair(&mut self) {
         self.pair = None;
+        self.local = None;
         self.global_pairs = false;
     }
 
@@ -921,12 +923,19 @@ impl PolicyEngine {
             boot_ms: g.time_boot_ms,
             t_ms: now_ms,
         };
-        // The two altitudes tell where home is. That moved: the pair is void,
-        // whether or not a HOME_POSITION has said so.
-        if self.pair.is_some_and(|(g, _)| {
-            (g.home_alt_amsl_m() - fix.home_alt_amsl_m()).abs() > HOME_ALT_TOLERANCE_M
-        }) {
-            self.pair = None;
+        // The two altitudes tell how high home is. That moved, whether or not
+        // a HOME_POSITION has said so: the pair is void, and AMSL targets are
+        // converted with the new altitude. Where home is horizontally, a fix
+        // does not tell.
+        let home_alt = fix.home_alt_amsl_m();
+        let moved = |alt: f64| (alt - home_alt).abs() > HOME_ALT_TOLERANCE_M;
+        if self.home.is_some_and(|h| moved(h.alt_amsl_m))
+            || self.pair.is_some_and(|(g, _)| moved(g.home_alt_amsl_m()))
+        {
+            self.require_new_pair();
+            if let Some(h) = self.home.as_mut() {
+                h.alt_amsl_m = home_alt;
+            }
         }
         self.global = Some(fix);
         self.global_pairs = true;
@@ -2204,12 +2213,9 @@ pub(crate) mod tests {
             e.on_global_position(&gpi_with_home(5000, 510.0, 500.0), 1000);
             e.on_local_position(&lpn(5000, 0.0, 0.0, -10.0), 1000);
             assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
-            let refused = |e: &PolicyEngine, t: u64| {
-                assert_eq!(
-                    denied(e.evaluate_local_setpoint(&sp, t)),
-                    "position_telemetry_mismatched",
-                    "{how} at {t}"
-                );
+            let refused = |e: &PolicyEngine, t: u64, code: &str| {
+                let got = denied(e.evaluate_local_setpoint(&sp, t));
+                assert_eq!(got, code, "{how} at {t}");
             };
             match how {
                 "home position" => assert!(e.on_home_position(&home_at(495.0)).is_some()),
@@ -2217,20 +2223,83 @@ pub(crate) mod tests {
                 _ => {}
             }
             if how != "altitudes" {
-                refused(&e, 1010);
+                refused(&e, 1010, "local_position_unavailable");
                 // A local position that would match the fix from before.
                 e.on_local_position(&lpn(5050, 0.0, 0.0, -10.0), 1050);
-                refused(&e, 1050);
+                refused(&e, 1050, "position_telemetry_mismatched");
             }
-            // The newer fix has no partner yet.
+            // The newer fix has no partner yet. Unless home was known to have
+            // moved before, it is this fix that voids the local position.
             e.on_global_position(&gpi_with_home(5300, 510.0, 495.0), 1300);
-            refused(&e, 1300);
+            let code = match how {
+                "home position" => "position_telemetry_mismatched",
+                _ => "local_position_unavailable",
+            };
+            refused(&e, 1300, code);
             // Its partner arrives: 35 m, clamped to 30 m above the new home.
             e.on_local_position(&lpn(5300, 0.0, 0.0, -10.0), 1310);
             let (m, c) = clamped(e.evaluate_local_setpoint(&sp, 1310));
             assert!(near(c[0].requested, 35.0), "{how}: {c:?}");
             assert!(near(m.z as f64, -25.0), "{how}: {}", m.z);
         }
+    }
+
+    /// Only a global fix follows the move, 50 ms after a local one from before
+    /// it. That is close enough to pair, but both have to be new.
+    #[test]
+    fn moving_home_voids_the_local_fix_from_before() {
+        let mut sp = local(POS_ONLY, frame::LOCAL_NED);
+        sp.z = -20.0;
+        for how in ["home position", "altitudes", "armed"] {
+            let mut e = PolicyEngine::new(test_config());
+            e.on_home_position(&home_at(500.0));
+            e.on_global_position(&gpi_with_home(5000, 510.0, 500.0), 1000);
+            e.on_local_position(&lpn(5000, 0.0, 0.0, -10.0), 1000);
+            assert_eq!(e.evaluate_local_setpoint(&sp, 1000), Verdict::Allow);
+            match how {
+                "home position" => assert!(e.on_home_position(&home_at(495.0)).is_some()),
+                "armed" => assert!(e.on_armed(1010).is_none()),
+                _ => {}
+            }
+            // Arming need not move home.
+            let home = if how == "armed" { 500.0 } else { 495.0 };
+            e.on_global_position(&gpi_with_home(5050, 510.0, home), 1050);
+            assert_eq!(
+                denied(e.evaluate_local_setpoint(&sp, 1050)),
+                "local_position_unavailable",
+                "{how}"
+            );
+            e.on_local_position(&lpn(5060, 0.0, 0.0, -10.0), 1060);
+            assert_eq!(
+                e.evaluate_local_setpoint(&sp, 1060),
+                Verdict::Allow,
+                "{how}"
+            );
+        }
+    }
+
+    /// Home was at 500 m, and the altitudes of the newest fix put it at 495 m.
+    /// A target at 530 m AMSL is 35 m above it, and used to pass as 30 m.
+    #[test]
+    fn absolute_targets_follow_a_home_altitude_seen_in_telemetry() {
+        let mut cfg = test_config();
+        cfg.limits.allow_absolute_alt_frames = true;
+        let mut e = PolicyEngine::new(cfg);
+        let before = e.on_home_position(&home_at(500.0)).unwrap();
+        e.on_global_position(&gpi_with_home(5000, 510.0, 500.0), 1000);
+        let sp = global(POS_ONLY, frame::GLOBAL_INT, 0.0, 0.0, 530.0);
+        assert_eq!(e.evaluate_global_setpoint(&sp, 1000), Verdict::Allow);
+        e.on_global_position(&gpi_with_home(5100, 510.0, 495.0), 1100);
+        let (m, c) = clamped(e.evaluate_global_setpoint(&sp, 1100));
+        assert!(near(c[0].requested, 35.0), "{c:?}");
+        assert_eq!(m.alt, 525.0);
+        // Only the altitude follows.
+        let after = e.home().unwrap();
+        assert!(near(after.alt_amsl_m, 495.0));
+        assert_eq!(
+            (after.lat_deg, after.lon_deg, after.source),
+            (before.lat_deg, before.lon_deg, before.source)
+        );
     }
 
     /// The newest fix counts from the old home until the next one arrives.

@@ -147,9 +147,10 @@ vehicle moves in that time (0.3 m at 3 m/s). Without such a pair inside
 `position_telemetry_mismatched`. At the default 10 Hz the streams normally
 overlap that closely; at a lower `position_rate_hz` they may not, and
 `LOCAL_NED` position targets can then be refused. When home moves, the pair is
-void and the target is refused until a new pair has arrived. A new
-`HOME_POSITION`, an arming, or altitudes that place home more than 0.1 m away
-from where the pair had it all count as a move. Position targets outside the
+void and the target is refused until a global and a local position have both
+arrived anew. A new `HOME_POSITION`, an arming, or a `GLOBAL_POSITION_INT` whose
+two altitudes place home more than 0.1 m higher or lower than known all count as
+a move. Position targets outside the
 window are moved onto its edge. Vertical velocity is limited so the vehicle
 cannot cross an edge within `velocity_horizon_s`. `NAV_TAKEOFF` altitude is
 clamped into the window.
@@ -187,7 +188,10 @@ preserved. Climb rate, descent rate and yaw rate are clamped individually.
 **Frames.** `SET_POSITION_TARGET_LOCAL_NED` in `LOCAL_NED`,
 `LOCAL_OFFSET_NED`, `BODY_NED` and `BODY_OFFSET_NED`.
 `SET_POSITION_TARGET_GLOBAL_INT` in the relative-altitude frames. AMSL
-frames are refused unless `allow_absolute_alt_frames` is set. Terrain frames,
+frames are refused unless `allow_absolute_alt_frames` is set. They are converted
+through the altitude of home, which comes from `HOME_POSITION` and follows
+`GLOBAL_POSITION_INT` when that places home more than 0.1 m higher or lower; its
+horizontal position stays as it was. Terrain frames,
 acceleration and force setpoints, partial axis masks and non-finite values
 are refused.
 
