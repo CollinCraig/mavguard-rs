@@ -490,8 +490,9 @@ pub struct PolicyConfig {
 pub const MAX_POSITION_PAIR_SKEW_MS: u64 = 100;
 
 /// Largest change of the altitude a GLOBAL_POSITION_INT measures its relative
-/// altitude from that still counts as the same home. Rounding stays far below.
-const HOME_ALT_TOLERANCE_M: f64 = 0.1;
+/// altitude from that still counts as the same home: 0.1 m. The messages count
+/// in millimeters, so the last micrometer only absorbs floating point error.
+const HOME_ALT_TOLERANCE_M: f64 = 0.1 + 1e-6;
 
 /// Latest valid global position fix.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -899,6 +900,11 @@ impl PolicyEngine {
     /// (0, 0) or outside the valid coordinate range is what an autopilot
     /// reports before it has a position, and is ignored.
     ///
+    /// So is a fix observed before the one held, which a UDP link can deliver
+    /// late: it would bring back an old position, and an old home altitude with
+    /// it. Only while the one held is fresh, though. An autopilot that restarts
+    /// starts its clock over, and is heard again once that fix has expired.
+    ///
     /// Returns the home position when this fix was latched as the fallback
     /// home (no HOME_POSITION has been seen yet).
     pub fn on_global_position(&mut self, g: &GlobalPositionInt, now_ms: u64) -> Option<Home> {
@@ -907,6 +913,13 @@ impl PolicyEngine {
         if (g.lat == 0 && g.lon == 0)
             || g.lat.unsigned_abs() > MAX_LAT_E7
             || g.lon.unsigned_abs() > MAX_LON_E7
+        {
+            return None;
+        }
+        // The signed difference stays right when the 32-bit clock wraps.
+        if self
+            .fresh_global(now_ms)
+            .is_some_and(|held| (g.time_boot_ms.wrapping_sub(held.boot_ms) as i32) < 0)
         {
             return None;
         }
@@ -2300,6 +2313,56 @@ pub(crate) mod tests {
             (after.lat_deg, after.lon_deg, after.source),
             (before.lat_deg, before.lon_deg, before.source)
         );
+    }
+
+    /// A fix from before home moved arrives after one that showed the move. It
+    /// used to bring the old home back, and 530 m AMSL passed as 30 m again.
+    #[test]
+    fn late_global_fix_does_not_bring_the_old_home_back() {
+        let mut cfg = test_config();
+        cfg.limits.allow_absolute_alt_frames = true;
+        let sp = global(POS_ONLY, frame::GLOBAL_INT, 0.0, 0.0, 530.0);
+        // The boot clock of the fix that shows the move, also just after a wrap.
+        for boot in [5100u32, 20] {
+            let mut e = PolicyEngine::new(cfg.clone());
+            e.on_home_position(&home_at(500.0));
+            let at = |ms_before: u32, home: f64| {
+                gpi_with_home(boot.wrapping_sub(ms_before), 510.0, home)
+            };
+            e.on_global_position(&at(100, 500.0), 1000);
+            e.on_global_position(&at(0, 495.0), 1100);
+            e.on_global_position(&at(50, 500.0), 1110);
+            let (m, _) = clamped(e.evaluate_global_setpoint(&sp, 1110));
+            assert_eq!(m.alt, 525.0, "boot {boot}");
+            // It does not count as fresh telemetry either.
+            assert!(e.telemetry_fresh(2600) && !e.telemetry_fresh(2601));
+        }
+    }
+
+    /// The clock of a restarted autopilot starts over. Its fixes count again as
+    /// soon as the last one from before has expired.
+    #[test]
+    fn global_fixes_are_accepted_again_after_an_autopilot_restart() {
+        let mut e = PolicyEngine::new(test_config());
+        e.on_global_position(&gpi_when(600_000, 0.0, 10.0), 1000);
+        e.on_global_position(&gpi_when(900, 40.0, 10.0), 2500);
+        assert!(e.distance_from_home_m(2500).unwrap() < 0.1);
+        e.on_global_position(&gpi_when(1000, 40.0, 10.0), 2600);
+        assert!((e.distance_from_home_m(2600).unwrap() - 40.0).abs() < 0.1);
+        e.on_global_position(&gpi_when(1100, 50.0, 10.0), 2700);
+        assert!((e.distance_from_home_m(2700).unwrap() - 50.0).abs() < 0.1);
+    }
+
+    /// 500.1 - 500.0 is a little more than 0.1 in floating point.
+    #[test]
+    fn home_altitude_tolerance_is_exact_to_the_millimeter() {
+        for (home, follows) in [(500.1, false), (499.9, false), (500.101, true)] {
+            let mut e = PolicyEngine::new(test_config());
+            e.on_home_position(&home_at(500.0));
+            e.on_global_position(&gpi_with_home(5000, 510.0, home), 1000);
+            let alt = e.home().unwrap().alt_amsl_m;
+            assert!(near(alt, 500.0) != follows, "{home}: {alt}");
+        }
     }
 
     /// The newest fix counts from the old home until the next one arrives.

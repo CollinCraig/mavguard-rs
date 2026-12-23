@@ -150,7 +150,10 @@ overlap that closely; at a lower `position_rate_hz` they may not, and
 void and the target is refused until a global and a local position have both
 arrived anew. A new `HOME_POSITION`, an arming, or a `GLOBAL_POSITION_INT` whose
 two altitudes place home more than 0.1 m higher or lower than known all count as
-a move. Position targets outside the
+a move. A `GLOBAL_POSITION_INT` that arrives late, with an older autopilot
+timestamp than the one held, is ignored until that one is older than
+`telemetry_timeout_ms`; after that, any timestamp is accepted, because a
+restarted autopilot counts from zero. Position targets outside the
 window are moved onto its edge. Vertical velocity is limited so the vehicle
 cannot cross an edge within `velocity_horizon_s`. `NAV_TAKEOFF` altitude is
 clamped into the window.
