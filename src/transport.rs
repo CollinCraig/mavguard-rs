@@ -32,6 +32,7 @@
 
 use crate::mavlink_v2::{straddles_frame, WireTail};
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
@@ -249,7 +250,7 @@ pub type EventTx = mpsc::Sender<(LinkId, LinkEvent)>;
 pub const URGENT_QUEUE: usize = 64;
 
 /// An outbound item and its place in the order the daemon queued things in.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Queued {
     order: u64,
     urgent: bool,
@@ -327,7 +328,8 @@ impl LaneOrder {
 /// it. Those were forwarded before the safety action was decided: delivered
 /// after the watchdog's zero-velocity setpoint, an old companion setpoint
 /// would set the vehicle moving again. Normal frames queued after the urgent
-/// one, such as the guard's heartbeat from the same tick, are kept.
+/// one, such as the guard's heartbeat from the same tick, are kept. The same
+/// goes for a frame already taken off the queue, see [`OutQueue::transmit`].
 #[derive(Debug)]
 struct OutQueue {
     urgent: mpsc::Receiver<Queued>,
@@ -335,6 +337,8 @@ struct OutQueue {
     /// First normal frame newer than the last urgent one, taken off the lane
     /// while the older ones were thrown away. Goes out before `normal`.
     held: Option<Queued>,
+    /// Urgent frame that stopped a normal one from being sent. Goes out first.
+    preempting: Option<Queued>,
     cancelled: watch::Receiver<u64>,
     /// Set on the flight controller link only.
     wire: Option<Wire>,
@@ -369,6 +373,7 @@ impl OutQueue {
             urgent,
             normal,
             held: None,
+            preempting: None,
             cancelled,
             wire: None,
         };
@@ -394,11 +399,32 @@ impl OutQueue {
         false
     }
 
-    /// Remember bytes the link has started to send.
-    fn note_sent(&mut self, bytes: &[u8]) {
-        if let Some(wire) = self.wire.as_mut() {
-            wire.tail.push(bytes);
+    /// Start to send `m`, the item taken last, by running `send`, which must
+    /// have no effect before it completes. A link that takes nothing can hold
+    /// it up for as long as it likes, and until it completes the item can still
+    /// be stopped: by a cancellation, or, when it is a normal one, by an urgent
+    /// frame, which is then the next item. `None` means that `m` was not sent.
+    async fn transmit(
+        &mut self,
+        m: &Queued,
+        send: impl Future<Output = io::Result<usize>>,
+    ) -> Option<io::Result<usize>> {
+        let sent = tokio::select! {
+            biased;
+            _ = until_cancelled(&mut self.cancelled, m.order) => return None,
+            Some(urgent) = self.urgent.recv(), if !m.urgent => {
+                // Back to where it came from. Taking the urgent frame throws
+                // it away with the others, unless it was queued later.
+                self.held = Some(m.clone());
+                self.preempting = Some(urgent);
+                return None;
+            }
+            sent = send => sent,
+        };
+        if let (Some(wire), Ok(1..)) = (self.wire.as_mut(), &sent) {
+            wire.tail.push(&m.item.bytes);
         }
+        Some(sent)
     }
 
     /// Next outbound item, urgent lane first. `None` once the daemon has
@@ -421,7 +447,8 @@ impl OutQueue {
 
     /// Next item, cancelled or not.
     async fn next(&mut self) -> Option<Queued> {
-        if let Ok(m) = self.urgent.try_recv() {
+        let urgent = self.preempting.take();
+        if let Some(m) = urgent.or_else(|| self.urgent.try_recv().ok()) {
             return Some(self.overtake(m));
         }
         if let Some(m) = self.held.take() {
@@ -453,6 +480,7 @@ impl OutQueue {
     /// Throw away everything queued in both lanes.
     fn discard(&mut self) {
         self.held = None;
+        self.preempting = None;
         while self.urgent.try_recv().is_ok() {}
         while self.normal.try_recv().is_ok() {}
     }
@@ -660,23 +688,17 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (rd, mut wr) = tokio::io::split(stream);
-    let mut cancelled = out_rx.cancelled.clone();
     let write = async {
         while let Some(out) = out_rx.recv_queued().await {
             if !out_rx.may_send(&out) {
                 continue;
             }
             let bytes = &out.item.bytes;
-            // A stream that takes nothing can hold a frame here for as long
-            // as it likes. Until its first byte is accepted the frame can
-            // still be cancelled; after that it has to be finished, or the
-            // other side would read the next frame as the rest of this one.
-            let first = tokio::select! {
-                biased;
-                _ = until_cancelled(&mut cancelled, out.order) => continue,
-                n = wr.write(bytes) => n,
+            // Once the first byte is accepted the frame has to be finished, or
+            // the other side would read the next one as the rest of this one.
+            let Some(first) = out_rx.transmit(&out, wr.write(bytes)).await else {
+                continue;
             };
-            out_rx.note_sent(bytes);
             let sent = match first {
                 Ok(0) if !bytes.is_empty() => Err(io::ErrorKind::WriteZero.into()),
                 Ok(n) => wr.write_all(&bytes[n..]).await,
@@ -906,8 +928,32 @@ async fn tcp_listen_task(
     }
 }
 
+/// What a UDP link needs of its socket. Dropping either future before it
+/// completes must leave nothing received or sent.
+trait Datagrams: Send + Sync + 'static {
+    fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> impl Future<Output = io::Result<(usize, SocketAddr)>> + Send;
+    fn send_to(
+        &self,
+        bytes: &[u8],
+        to: SocketAddr,
+    ) -> impl Future<Output = io::Result<usize>> + Send;
+}
+
+impl Datagrams for UdpSocket {
+    async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        UdpSocket::recv_from(self, buf).await
+    }
+
+    async fn send_to(&self, bytes: &[u8], to: SocketAddr) -> io::Result<usize> {
+        UdpSocket::send_to(self, bytes, to).await
+    }
+}
+
 async fn udp_task(
-    socket: UdpSocket,
+    socket: impl Datagrams,
     mode: UdpPeers,
     link: LinkId,
     events: EventTx,
@@ -1017,15 +1063,14 @@ async fn udp_task(
                 if !out_rx.may_send(&m) {
                     continue;
                 }
-                let out = m.item;
-                if !peers.is_empty() {
-                    out_rx.note_sent(&out.bytes);
-                }
                 // A pinned or fixed link holds at most one peer, so frames
                 // for the flight controller are never fanned out.
                 for (addr, p) in peers.iter() {
-                    if out.peer.is_none_or(|id| id == p.id) {
-                        let _ = socket.send_to(&out.bytes, addr).await;
+                    if m.item.peer.is_none_or(|id| id == p.id) {
+                        let send = socket.send_to(&m.item.bytes, *addr);
+                        if out_rx.transmit(&m, send).await.is_none() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1108,6 +1153,184 @@ mod tests {
             let mut got = vec![0u8; second.len()];
             timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
             assert_eq!(got, second);
+        }
+    }
+
+    /// Let the other tasks of this single-threaded test run until they wait.
+    async fn settle() {
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The writer has taken a setpoint and waits for room to send its first
+    /// byte when the watchdog's stop is queued. The stop goes first and the
+    /// setpoint not at all. A frame that has begun is finished.
+    #[tokio::test]
+    async fn urgent_frame_replaces_a_normal_one_that_has_not_begun() {
+        for (before, expected) in [
+            // The pipe holds 8 bytes. It is full, and "old" has not begun.
+            (&b"12345678"[..], &b"12345678STOPnew"[..]),
+            // The frame itself is only partly out.
+            (b"123456789abc", b"123456789abcSTOPnew"),
+        ] {
+            let (normal_tx, urgent_tx, mut queue) = OutQueue::new(8, URGENT_QUEUE);
+            let (near, mut far) = tokio::io::duplex(8);
+            let (etx, _erx) = mpsc::channel(16);
+            tokio::spawn(async move { pump_stream(near, 1, FC_TEST_LINK, &etx, &mut queue).await });
+            normal_tx.try_send(outbound(before)).unwrap();
+            normal_tx.try_send(outbound(b"old")).unwrap();
+            settle().await;
+            urgent_tx.try_send(outbound(b"STOP")).unwrap();
+            normal_tx.try_send(outbound(b"new")).unwrap();
+            settle().await;
+            let mut got = vec![0u8; expected.len()];
+            timeout(T, far.read_exact(&mut got)).await.unwrap().unwrap();
+            assert_eq!(got, expected);
+        }
+    }
+
+    /// A normal frame queued after the urgent one can already be in hand. It
+    /// waits for the urgent one and is not lost.
+    #[tokio::test]
+    async fn normal_frame_newer_than_the_urgent_one_is_put_back() {
+        let (normal_tx, urgent_tx, mut queue) = OutQueue::new(8, URGENT_QUEUE);
+        urgent_tx.try_send(outbound(b"STOP")).unwrap();
+        normal_tx.try_send(outbound(b"new")).unwrap();
+        let newer = queue.normal.recv().await.unwrap();
+        let sent = timeout(T, queue.transmit(&newer, std::future::pending())).await;
+        assert!(matches!(sent, Ok(None)));
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"STOP");
+        assert_eq!(&*queue.recv().await.unwrap().bytes, b"new");
+    }
+
+    /// A socket whose sends wait until the test says how they end.
+    struct FakeSocket {
+        started: mpsc::UnboundedSender<Vec<u8>>,
+        outcome: tokio::sync::Mutex<mpsc::UnboundedReceiver<bool>>,
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl Datagrams for FakeSocket {
+        async fn recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            std::future::pending().await
+        }
+
+        async fn send_to(&self, bytes: &[u8], _: SocketAddr) -> io::Result<usize> {
+            self.started.send(bytes.to_vec()).unwrap();
+            if self.outcome.lock().await.recv().await == Some(true) {
+                self.sent.lock().unwrap().push(bytes.to_vec());
+                return Ok(bytes.len());
+            }
+            Err(io::ErrorKind::ConnectionRefused.into())
+        }
+    }
+
+    struct UdpRig {
+        link: LinkHandle,
+        started: mpsc::UnboundedReceiver<Vec<u8>>,
+        outcome: mpsc::UnboundedSender<bool>,
+        sent: Arc<Mutex<Vec<Vec<u8>>>>,
+        _events: mpsc::Receiver<(LinkId, LinkEvent)>,
+    }
+
+    impl UdpRig {
+        /// A flight controller link over a fake socket.
+        fn new() -> UdpRig {
+            let (out, urgent, mut queue) = OutQueue::new(8, URGENT_QUEUE);
+            queue.wire = Some(Wire::default());
+            let (started_tx, started) = mpsc::unbounded_channel();
+            let (outcome, outcome_rx) = mpsc::unbounded_channel();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let socket = FakeSocket {
+                started: started_tx,
+                outcome: tokio::sync::Mutex::new(outcome_rx),
+                sent: sent.clone(),
+            };
+            let (etx, events) = mpsc::channel(16);
+            let peer = UdpPeers::Fixed(([127, 0, 0, 1], 9).into());
+            tokio::spawn(udp_task(socket, peer, FC_TEST_LINK, etx, queue));
+            UdpRig {
+                link: LinkHandle {
+                    out,
+                    urgent,
+                    local_addr: None,
+                    endpoint: "udpout://127.0.0.1:9".parse().unwrap(),
+                },
+                started,
+                outcome,
+                sent,
+                _events: events,
+            }
+        }
+
+        /// Wait until the link has begun to send `bytes` and is held up.
+        async fn pending(&mut self, bytes: &[u8]) {
+            let got = timeout(T, self.started.recv()).await.unwrap().unwrap();
+            assert_eq!(got, bytes);
+        }
+
+        fn sent(&self) -> Vec<Vec<u8>> {
+            self.sent.lock().unwrap().clone()
+        }
+    }
+
+    /// The mode command waits for room in the socket when the pilot takes
+    /// over. It was off the queue already and used to go out regardless.
+    #[tokio::test]
+    async fn cancellation_reaches_a_blocked_udp_send() {
+        let mut r = UdpRig::new();
+        r.link.urgent.try_send(outbound(b"LOITER")).unwrap();
+        r.pending(b"LOITER").await;
+        r.link.cancel_queued();
+        r.link.out.try_send(outbound(b"after")).unwrap();
+        r.pending(b"after").await;
+        r.outcome.send(true).unwrap();
+        settle().await;
+        assert_eq!(r.sent(), [b"after"]);
+    }
+
+    /// The stop does not wait behind a setpoint that waits for the socket.
+    #[tokio::test]
+    async fn urgent_frame_replaces_a_blocked_normal_udp_send() {
+        let mut r = UdpRig::new();
+        r.link.out.try_send(outbound(b"setpoint")).unwrap();
+        r.pending(b"setpoint").await;
+        r.link.urgent.try_send(outbound(b"STOP")).unwrap();
+        r.pending(b"STOP").await;
+        r.outcome.send(true).unwrap();
+        settle().await;
+        assert_eq!(r.sent(), [b"STOP"]);
+    }
+
+    /// Only what was sent counts as sent. The first half of a hidden frame
+    /// makes the second half refused, unless it never went out.
+    #[tokio::test]
+    async fn failed_or_cancelled_udp_sends_leave_no_wire_history() {
+        use crate::mavlink_v2::{encode, Header, Version};
+        let v1 = Header {
+            version: Version::V1,
+            ..Header::v2(0, 255, 190)
+        };
+        let hidden = encode(v1, 11, &[4, 0, 0, 0, 1, 1]).unwrap();
+        let (first, second) = hidden.split_at(7);
+        for how in ["sent", "failed", "cancelled"] {
+            let mut r = UdpRig::new();
+            r.link.out.try_send(outbound(first)).unwrap();
+            r.pending(first).await;
+            match how {
+                "cancelled" => r.link.cancel_queued(),
+                _ => r.outcome.send(how == "sent").unwrap(),
+            }
+            r.link.out.try_send(outbound(second)).unwrap();
+            r.link.out.try_send(outbound(b"next")).unwrap();
+            if how != "sent" {
+                r.pending(second).await;
+                r.outcome.send(true).unwrap();
+            }
+            r.pending(b"next").await;
+            let expected = if how == "sent" { first } else { second };
+            assert_eq!(r.sent(), [expected], "{how}");
         }
     }
 

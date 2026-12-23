@@ -343,10 +343,12 @@ system cannot be overtaken. That matters on a slow TCP link, see
 [Slow TCP autopilot links](#slow-tcp-autopilot-links).
 
 When an autopilot heartbeat shows that the vehicle left GUIDED or disarmed,
-everything still queued for it in both lanes is cancelled, including, on TCP
-and serial, a frame the link writer has taken but the link has not begun to
+everything still queued for it in both lanes is cancelled, including a frame
+the link writer has taken but the socket or serial port has not begun to
 accept. Otherwise a LOITER held up by a slow link could override the mode the
-pilot had just chosen. Fallback frames dropped before they reach the link writer's queue are
+pilot had just chosen. An urgent frame replaces a setpoint that waits there in
+the same way. A frame that is already partly written is finished first.
+Fallback frames dropped before they reach the link writer's queue are
 audited as `queued_fallback_cancelled`. Frames cancelled inside that queue
 leave no record of their own, only the mode change that caused it.
 
