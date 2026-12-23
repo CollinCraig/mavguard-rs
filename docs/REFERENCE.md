@@ -296,7 +296,9 @@ before the guard's next 10 ms tick does not undo that. The guard then:
    has already received still waits in its queue, as after a link stall, the
    mode in view may be out of date: companion control is refused
    (`vehicle_telemetry_queued`), and the watchdog neither trips, retries nor
-   restores control until the queue is empty. If the queue never empties for
+   restores control until the queue is empty. If the companion's deadline passed
+   in the meantime, control stays refused (`companion_deadline_missed`) until
+   the watchdog has decided on it. If the queue never empties for
    longer than `vehicle_state_timeout_ms`, or the vehicle heartbeat expires
    first, the view counts as stale: a trip sends the setpoint and holds the mode
    command. A vehicle last seen armed in GUIDED still gets that one setpoint

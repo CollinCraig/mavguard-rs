@@ -293,7 +293,8 @@ impl Supervisor {
     /// heartbeat, so once the newest one is older than
     /// `vehicle_state_timeout_ms` control is refused, long before the
     /// vehicle heartbeat timeout declares the autopilot lost. For the same
-    /// reason control is refused while newer flight controller data waits.
+    /// reason control is refused while newer flight controller data waits, and
+    /// until a companion deadline missed in that time has been judged.
     pub fn gate_control(&self, now_ms: u64) -> Result<(), &'static str> {
         match self.state {
             State::AwaitingVehicle => Err("vehicle_state_unknown"),
@@ -309,6 +310,8 @@ impl Supervisor {
                     Err("vehicle_state_stale")
                 } else if self.backlog_since_ms.is_some() {
                     Err("vehicle_telemetry_queued")
+                } else if self.missed_deadline_ms.is_some() {
+                    Err("companion_deadline_missed")
                 } else {
                     Ok(())
                 }
@@ -1945,6 +1948,20 @@ pub(crate) mod tests {
         let a = s.on_vehicle_heartbeat(1, 1, &hb(4, true), 1130);
         assert!(!a.contains(&Action::SendZeroVelocity), "{a:?}");
         assert_eq!(s.state(), State::Active);
+    }
+
+    /// The queue runs empty without another vehicle heartbeat, and a setpoint
+    /// comes before the next tick: the watchdog has not judged the overrun yet.
+    #[test]
+    fn control_stays_refused_until_a_missed_deadline_is_settled() {
+        let mut s = flying(0);
+        s.on_vehicle_heartbeat_queued(1, 1, &hb(4, true), 400, true);
+        assert!(s.on_companion_heartbeat(255, 190, 700).is_empty());
+        s.set_vehicle_backlog(false, 701);
+        assert_eq!(s.state(), State::Active);
+        assert_eq!(s.gate_control(701), Err("companion_deadline_missed"));
+        assert!(has_trip(&s.tick(702)));
+        assert_eq!(s.gate_control(702), Err("watchdog_tripped"));
     }
 
     /// `custom_mode` means nothing without MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
