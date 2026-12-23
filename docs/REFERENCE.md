@@ -301,7 +301,9 @@ before the guard's next 10 ms tick does not undo that. The guard then:
    first, the view counts as stale: a trip sends the setpoint and holds the mode
    command. A vehicle last seen armed in GUIDED still gets that one setpoint
    after its heartbeat has expired. The trip then stays latched for the next
-   heartbeat. The guard then
+   heartbeat. A companion that comes back after its deadline while the queue is
+   busy does not cancel the trip: it is decided once the newest mode is known.
+   The guard then
    repeats both every `retry_interval_ms` until the autopilot reports the new
    mode. A command counts as refused when an autopilot heartbeat from at
    least half a retry interval later still reports GUIDED (ArduCopter
@@ -438,8 +440,13 @@ The guard's own 1 Hz `HEARTBEAT` (component 194) carries the state in
 - **Hidden frames.** A companion frame is refused with `embedded_frame` when a
   second valid MAVLink frame starts inside it, or straddles it and the
   companion bytes forwarded just before. Otherwise an autopilot that loses a
-  few bytes on the link could decode the hidden frame. A frame that straddles
-  one of the guard's own frames is not checked.
+  few bytes on the link could decode the hidden frame. The check is as tolerant
+  as the autopilot's parser, which takes a MAVLink 1 frame of any length. A
+  frame that carries more than 16 headers of known messages is refused as well.
+  The link writer repeats the straddling check against the bytes it really sent
+  last, the guard's own included, because frames in between may have been
+  dropped or cancelled. A frame stopped there is logged as a warning and has no
+  audit record. The watchdog's stop and mode command are sent in any case.
 - **MAVLink 1 length check.** MAVLink 1 neither truncates payloads nor carries
   extension fields, so every message has exactly one valid length. A header
   with any other length is rejected at the header, without waiting for the rest
@@ -697,6 +704,7 @@ Forwarded control commands get their own record up to 16 times per window, then
 fold per command. Companion connects, disconnects, refused datagrams and
 rate-limit reports are written in full up to 8 per window together and folded
 per reason after that, so a client that reconnects in a loop is bounded too.
+Their window is at least one second, also with `coalesce_window_ms = 0`.
 A denial storm therefore costs a bounded number of records per second
 instead of one storage sync per frame, and cannot push watchdog and override
 records out of the ring. Every denied command is still answered with its own
