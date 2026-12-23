@@ -281,10 +281,14 @@ GUIDED, the guard:
    GUIDED, and the mode command goes out at once, or shows another mode, and
    the trip sends no mode command at all. While autopilot data that the guard
    has already received still waits in its queue, as after a link stall, the
-   mode in view may be out of date: the watchdog then neither trips, retries
-   nor restores control until the queue is empty. If the queue never empties
-   for longer than `vehicle_state_timeout_ms`, the view counts as stale: a trip
-   sends the setpoint and holds the mode command. The guard then
+   mode in view may be out of date: companion control is refused
+   (`vehicle_telemetry_queued`), and the watchdog neither trips, retries nor
+   restores control until the queue is empty. If the queue never empties for
+   longer than `vehicle_state_timeout_ms`, or the vehicle heartbeat expires
+   first, the view counts as stale: a trip sends the setpoint and holds the mode
+   command. A vehicle last seen armed in GUIDED still gets that one setpoint
+   after its heartbeat has expired. The trip then stays latched for the next
+   heartbeat. The guard then
    repeats both every `retry_interval_ms` until the autopilot reports the new
    mode. A command counts as refused when an autopilot heartbeat from at
    least half a retry interval later still reports GUIDED (ArduCopter
@@ -326,7 +330,8 @@ shows a mode other than GUIDED, the guard enters `YIELDED_TO_PILOT`, writes
 `PILOT_OVERRIDE`, drops every companion setpoint and answers every control
 command with `MAV_RESULT_DENIED`, including `DO_SET_MODE` back to GUIDED. A
 companion cannot take control back. Only a mode change to GUIDED made
-somewhere else returns it. Read-only requests keep working throughout.
+somewhere else returns it, and only once the guard has processed all autopilot
+data it has received: an old GUIDED heartbeat in a backlog restores nothing. Read-only requests keep working throughout.
 
 A request for GUIDED is refused in every state, not only after the guard has
 yielded. Between the pilot's mode switch (or a failsafe's mode change) and

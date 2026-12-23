@@ -246,11 +246,21 @@ impl Daemon {
                     Err(_) => break,
                 }
             }
+            // Queued telemetry refuses companion control, so what arrives
+            // meanwhile is processed first, up to one more batch in total.
+            let mut fc_room = EVENT_BATCH;
             for _ in 0..EVENT_BATCH {
-                match self.events.try_recv() {
-                    Ok((link, ev)) => self.on_link_event(link, ev, &mut out),
-                    Err(_) => break,
+                let Ok((link, ev)) = self.events.try_recv() else {
+                    break;
+                };
+                while fc_room > 0 {
+                    let Ok((fc_link, fc_ev)) = self.fc_events.try_recv() else {
+                        break;
+                    };
+                    fc_room -= 1;
+                    self.on_link_event(fc_link, fc_ev, &mut out);
                 }
+                self.on_link_event(link, ev, &mut out);
             }
             // The watchdog is evaluated on wall time, not on which branch
             // happened to win the select.
@@ -295,8 +305,8 @@ impl Daemon {
         stats
     }
 
-    /// Tell the watchdog whether vehicle telemetry is still queued: the mode
-    /// it would act on may then be out of date.
+    /// Tell the supervisor whether vehicle telemetry is still queued: the mode
+    /// it would act on, or allow control in, may then be out of date.
     fn note_fc_backlog(&mut self, now: u64) {
         let pending = !self.fc_events.is_empty();
         self.guard.set_fc_backlog(pending, now);
@@ -430,7 +440,7 @@ impl Daemon {
                 if take == 0 {
                     return;
                 }
-                // A companion heartbeat evaluates the watchdog too.
+                // Companion control and heartbeats depend on the vehicle mode.
                 self.note_fc_backlog(now);
                 let parser = self.parsers.entry(peer).or_default();
                 parser.push(&bytes[..take]);
@@ -618,6 +628,30 @@ mod tests {
             }
             d.on_link_event(1, heartbeat(1, 191, 0, 8), &mut out);
             assert_eq!(trips(&sink), expected, "queued {queued}");
+        }
+    }
+
+    /// The pilot has control and an old GUIDED heartbeat is followed by the
+    /// pilot's mode in the part still queued: control never comes back.
+    #[tokio::test]
+    async fn control_is_not_restored_between_batches() {
+        for (last_mode, expected) in [(4, 1), (0, 0)] {
+            let (mut d, tx, sink) = daemon(1000).await;
+            let mut out = Vec::new();
+            d.on_link_event(1, heartbeat(1, 191, 0, 8), &mut out);
+            d.on_link_event(FC_LINK, heartbeat(1, 1, 0, 3), &mut out);
+            for _ in 0..EVENT_BATCH * 2 {
+                tx.try_send((FC_LINK, heartbeat(1, 1, 4, 3))).unwrap();
+            }
+            tx.try_send((FC_LINK, heartbeat(1, 1, last_mode, 3)))
+                .unwrap();
+            d.run(tokio::time::sleep(Duration::from_millis(100))).await;
+            let restored = sink
+                .events()
+                .iter()
+                .filter(|e| e.reason == "companion_control_restored")
+                .count();
+            assert_eq!(restored, expected, "last mode {last_mode}");
         }
     }
 
