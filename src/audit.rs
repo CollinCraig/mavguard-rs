@@ -310,10 +310,11 @@ impl RingWriter {
         }
         fs::create_dir_all(&cfg.dir)?;
         let active = Self::active_path(&cfg.dir);
-        let mut last_seq = None;
-        if active.exists() {
-            last_seq = repair_and_last_seq(&active)?;
-        }
+        let (mut last_seq, torn) = if active.exists() {
+            repair_and_last_seq(&active)?
+        } else {
+            (None, false)
+        };
         if last_seq.is_none() {
             let prev = Self::rotated_path(&cfg.dir, 1);
             if prev.exists() {
@@ -328,7 +329,7 @@ impl RingWriter {
             detached: false,
             size,
             next_seq: last_seq.map_or(1, |s| s + 1),
-            torn: false,
+            torn,
             dirty: false,
             last_sync: Instant::now(),
         })
@@ -461,6 +462,10 @@ fn sync_dir(dir: &Path) {
 
 const TAIL_WINDOW: u64 = 64 * 1024;
 
+/// A sequence number from here on is damage: at a million records per second it
+/// would take 285 years to get there.
+const SEQ_LIMIT: u64 = 1 << 53;
+
 /// Read the tail of a file. Returns the offset of the tail window and its
 /// bytes.
 fn read_tail(path: &Path) -> io::Result<(u64, Vec<u8>)> {
@@ -473,25 +478,14 @@ fn read_tail(path: &Path) -> io::Result<(u64, Vec<u8>)> {
     Ok((start, buf))
 }
 
-/// Returns (length of the file up to and including its last newline, sequence
-/// number of the last complete record that parses).
-fn tail_last_seq(path: &Path) -> io::Result<(u64, Option<u64>)> {
+/// Return the safe truncation point and the last recoverable sequence.
+/// Without a newline in a partial window we cannot safely truncate.
+fn tail_last_seq(path: &Path) -> io::Result<(Option<u64>, Option<u64>)> {
     let (start, buf) = read_tail(path)?;
-    let complete = match buf.iter().rposition(|b| *b == b'\n') {
-        Some(i) => i + 1,
-        // No newline in the window. If the window covers the whole file
-        // there is no complete record at all.
-        None => {
-            return Ok((
-                if start == 0 {
-                    0
-                } else {
-                    start + buf.len() as u64
-                },
-                None,
-            ));
-        }
+    let Some(end) = buf.iter().rposition(|b| *b == b'\n') else {
+        return Ok(((start == 0).then_some(0), None));
     };
+    let complete = end + 1;
     let seq = buf[..complete]
         .split(|b| *b == b'\n')
         .rev()
@@ -500,20 +494,23 @@ fn tail_last_seq(path: &Path) -> io::Result<(u64, Option<u64>)> {
             serde_json::from_slice::<Value>(l)
                 .ok()
                 .and_then(|v| v.get("seq").and_then(Value::as_u64))
+                .filter(|seq| *seq < SEQ_LIMIT)
         });
-    Ok((start + complete as u64, seq))
+    Ok((Some(start + complete as u64), seq))
 }
 
-/// Truncate a torn trailing line and return the last sequence number.
-fn repair_and_last_seq(path: &Path) -> io::Result<Option<u64>> {
+/// Repair the tail and report whether the next append needs a separator.
+fn repair_and_last_seq(path: &Path) -> io::Result<(Option<u64>, bool)> {
     let len = fs::metadata(path)?.len();
-    let (complete_len, seq) = tail_last_seq(path)?;
+    let (Some(complete_len), seq) = tail_last_seq(path)? else {
+        return Ok((None, true));
+    };
     if complete_len < len {
         let f = OpenOptions::new().write(true).open(path)?;
         f.set_len(complete_len)?;
         f.sync_all()?;
     }
-    Ok(seq)
+    Ok((seq, false))
 }
 
 /// Destination for audit events.
@@ -801,17 +798,18 @@ impl Coalescer {
     pub fn take_idle(&mut self, now_ms: u64) -> Vec<Tail> {
         let window = self.window_ms;
         let mut tails = Vec::new();
-        self.slots.retain(|(kind, _, reason), slot| {
+        self.slots.retain(|(kind, class, reason), slot| {
             if now_ms.saturating_sub(slot.seen_ms) < window {
                 return true;
             }
             if slot.suppressed > 0 {
-                tails.push(Tail {
+                let tail = Tail {
                     kind: *kind,
                     reason,
                     count: slot.suppressed,
                     origin: slot.origin,
-                });
+                };
+                tails.push((*class, tail));
             }
             false
         });
@@ -825,20 +823,33 @@ impl Coalescer {
             .slots
             .drain()
             .filter(|(_, slot)| slot.suppressed > 0)
-            .map(|((kind, _, reason), slot)| Tail {
-                kind,
-                reason,
-                count: slot.suppressed,
-                origin: slot.origin,
+            .map(|((kind, class, reason), slot)| {
+                let tail = Tail {
+                    kind,
+                    reason,
+                    count: slot.suppressed,
+                    origin: slot.origin,
+                };
+                (class, tail)
             })
             .collect();
         Self::ordered(tails)
     }
 
-    /// Stable order, so the log does not depend on hash iteration.
-    fn ordered(mut tails: Vec<Tail>) -> Vec<Tail> {
-        tails.sort_by_key(|t| (t.kind.as_str(), t.reason, t.origin.msgid, t.origin.command));
-        tails
+    /// Stable order, so the log does not depend on hash iteration. The class
+    /// comes last: denied writes of different parameters differ only in it.
+    fn ordered(mut tails: Vec<(u32, Tail)>) -> Vec<Tail> {
+        tails.sort_by_key(|(class, t)| {
+            let origin = t.origin;
+            (
+                t.kind.as_str(),
+                t.reason,
+                origin.msgid,
+                origin.command,
+                *class,
+            )
+        });
+        tails.into_iter().map(|(_, tail)| tail).collect()
     }
 }
 
@@ -1170,6 +1181,44 @@ pub(crate) mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Zeros after the last record, as a power cut leaves them, too many to
+    /// find a line end in the part that is read back.
+    #[test]
+    fn first_record_after_a_long_torn_line_is_a_line_of_its_own() {
+        let dir = scratch_dir("torn-long");
+        fs::create_dir_all(&dir).unwrap();
+        let active = RingWriter::active_path(&dir);
+        fs::write(&active, vec![0; TAIL_WINDOW as usize + 1]).unwrap();
+        let mut w = RingWriter::open(cfg(&dir, 1 << 20, 3)).unwrap();
+        w.append(&ev(Kind::System, "startup")).unwrap();
+        let bytes = fs::read(&active).unwrap();
+        let last = bytes.trim_ascii_end().rsplit(|b| *b == b'\n').next();
+        let v: Value = serde_json::from_slice(last.unwrap()).expect("valid JSON line");
+        assert_eq!(v["reason"], "startup");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Counting on from a damaged number near `u64::MAX` would overflow.
+    #[test]
+    fn sequence_number_no_guard_can_reach_is_skipped_as_damage() {
+        for damaged in [u64::MAX, u64::MAX - 1] {
+            let dir = scratch_dir("seq-max");
+            {
+                let mut w = RingWriter::open(cfg(&dir, 1 << 20, 3)).unwrap();
+                w.append(&ev(Kind::System, "a")).unwrap();
+            }
+            let active = RingWriter::active_path(&dir);
+            let mut f = OpenOptions::new().append(true).open(&active).unwrap();
+            writeln!(f, "{{\"seq\":{damaged}}}").unwrap();
+            drop(f);
+            let mut w = RingWriter::open(cfg(&dir, 1 << 20, 3)).unwrap();
+            for expected in 2..5 {
+                assert_eq!(w.append(&ev(Kind::System, "b")).unwrap(), expected);
+            }
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     #[test]
     fn oversized_record_is_shortened_not_dropped() {
         let e = Event::new(Kind::Denied, 1, "r").with("blob", "y".repeat(10_000));
@@ -1296,6 +1345,29 @@ pub(crate) mod tests {
             ]
         );
         assert!(c.take_all().is_empty());
+    }
+
+    #[test]
+    fn tails_that_differ_only_in_class_keep_a_stable_order() {
+        // Denied parameter writes: one class per name, all from one message.
+        let origin = Origin {
+            msgid: 23,
+            ..Origin::default()
+        };
+        let pending = || {
+            let mut c = Coalescer::new(1000);
+            for class in 1..=16 {
+                // The count tells the classes apart.
+                for _ in 0..=class {
+                    c.admit_from(Kind::Denied, class, "param_set", 0, origin);
+                }
+            }
+            c
+        };
+        let counts = |tails: Vec<Tail>| tails.iter().map(|t| t.count).collect::<Vec<_>>();
+        let expected: Vec<u32> = (1..=16).collect();
+        assert_eq!(counts(pending().take_idle(1000)), expected);
+        assert_eq!(counts(pending().take_all()), expected);
     }
 
     #[test]

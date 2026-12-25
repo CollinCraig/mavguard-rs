@@ -6,8 +6,19 @@ use mavguard::audit::{AuditHandle, RingWriter};
 use mavguard::config::Config;
 use mavguard::daemon::Daemon;
 use mavguard::log;
+use std::ffi::OsString;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+// The standard printing macros panic when nobody reads the output, which
+// would replace the exit status, also that of the `--check` before a start.
+macro_rules! cli_output {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stdout(), $($arg)*); }};
+}
+macro_rules! cli_error {
+    ($($arg:tt)*) => {{ let _ = writeln!(io::stderr(), $($arg)*); }};
+}
 
 const USAGE: &str = "\
 mavguard: MAVLink safety supervisor
@@ -43,37 +54,39 @@ enum Parsed {
     Exit(ExitCode),
 }
 
-fn parse_args(mut argv: impl Iterator<Item = String>) -> Parsed {
+fn parse_args(mut argv: impl Iterator<Item = OsString>) -> Parsed {
     let mut config = None;
     let mut check = false;
     let mut log_level = None;
     while let Some(arg) = argv.next() {
-        match arg.as_str() {
+        // Only a file name may be something other than Unicode.
+        let arg = arg.to_string_lossy();
+        match &*arg {
             "-h" | "--help" => {
-                print!("{USAGE}");
+                let _ = write!(io::stdout(), "{USAGE}");
                 return Parsed::Exit(ExitCode::SUCCESS);
             }
             "-V" | "--version" => {
-                println!("mavguard {}", env!("CARGO_PKG_VERSION"));
+                cli_output!("mavguard {}", env!("CARGO_PKG_VERSION"));
                 return Parsed::Exit(ExitCode::SUCCESS);
             }
             "--check" => check = true,
             "-c" | "--config" => match argv.next() {
                 Some(p) => config = Some(PathBuf::from(p)),
                 None => {
-                    eprintln!("error: {arg} needs a file argument\n\n{USAGE}");
+                    cli_error!("error: {arg} needs a file argument\n\n{USAGE}");
                     return Parsed::Exit(ExitCode::from(2));
                 }
             },
-            "--log-level" => match argv.next().as_deref().and_then(log::parse_level) {
+            "--log-level" => match argv.next().and_then(|l| log::parse_level(l.to_str()?)) {
                 Some(l) => log_level = Some(l),
                 None => {
-                    eprintln!("error: --log-level needs error, warn, info or debug\n\n{USAGE}");
+                    cli_error!("error: --log-level needs error, warn, info or debug\n\n{USAGE}");
                     return Parsed::Exit(ExitCode::from(2));
                 }
             },
             other => {
-                eprintln!("error: unexpected argument '{other}'\n\n{USAGE}");
+                cli_error!("error: unexpected argument '{other}'\n\n{USAGE}");
                 return Parsed::Exit(ExitCode::from(2));
             }
         }
@@ -85,7 +98,7 @@ fn parse_args(mut argv: impl Iterator<Item = String>) -> Parsed {
             log_level,
         }),
         None => {
-            eprintln!("error: --config is required\n\n{USAGE}");
+            cli_error!("error: --config is required\n\n{USAGE}");
             Parsed::Exit(ExitCode::from(2))
         }
     }
@@ -95,25 +108,29 @@ fn print_summary(cfg: &Config) {
     let l = &cfg.guard.policy.limits;
     let c = &cfg.guard.policy.commands;
     let s = &cfg.guard.supervisor;
-    println!("configuration OK");
-    println!("  fc link            {}", cfg.fc);
+    cli_output!("configuration OK");
+    cli_output!("  fc link            {}", cfg.fc);
     if let Some(peer) = cfg.fc_peer {
-        println!("  fc peer            {peer} (all other senders refused)");
+        cli_output!("  fc peer            {peer} (all other senders refused)");
     }
     for ep in &cfg.companions {
-        println!("  companion link     {ep}");
+        cli_output!("  companion link     {ep}");
     }
-    println!(
+    cli_output!(
         "  altitude envelope  {} m to {} m above home",
-        l.min_alt_m, l.max_alt_m
+        l.min_alt_m,
+        l.max_alt_m
     );
-    println!("  geofence radius    {} m", l.max_radius_m);
-    println!(
+    cli_output!("  geofence radius    {} m", l.max_radius_m);
+    cli_output!(
         "  speed limits       horizontal {} m/s, climb {} m/s, descent {} m/s, yaw {} rad/s",
-        l.max_horiz_speed_mps, l.max_climb_rate_mps, l.max_descent_rate_mps, l.max_yaw_rate_rad_s
+        l.max_horiz_speed_mps,
+        l.max_climb_rate_mps,
+        l.max_descent_rate_mps,
+        l.max_yaw_rate_rad_s
     );
-    println!("  require telemetry  {}", l.require_valid_telemetry);
-    println!(
+    cli_output!("  require telemetry  {}", l.require_valid_telemetry);
+    cli_output!(
         "  position targets   {}",
         if l.allow_position_targets {
             "allowed (transit speed is set by the autopilot)"
@@ -121,9 +138,9 @@ fn print_summary(cfg: &Config) {
             "denied"
         }
     );
-    println!("  allowed commands   {:?}", c.allow);
-    println!("  allowed modes      {:?}", c.allowed_modes);
-    println!(
+    cli_output!("  allowed commands   {:?}", c.allow);
+    cli_output!("  allowed modes      {:?}", c.allowed_modes);
+    cli_output!(
         "  companion arming   {}",
         if !c
             .allow
@@ -136,19 +153,20 @@ fn print_summary(cfg: &Config) {
             "disarm only, arming is left to the pilot"
         }
     );
-    println!("  allow PARAM_SET    {}", c.allow_param_set);
-    println!(
+    cli_output!("  allow PARAM_SET    {}", c.allow_param_set);
+    cli_output!(
         "  watchdog           {} ms -> mode {}, mode {} after {} refusals",
         s.companion_heartbeat_timeout_ms,
         s.fallback_mode,
         s.escalation_mode,
         s.escalate_after_refusals
     );
-    println!(
+    cli_output!(
         "  vehicle state      control refused after {} ms, vehicle lost after {} ms",
-        s.vehicle_state_timeout_ms, s.vehicle_heartbeat_timeout_ms
+        s.vehicle_state_timeout_ms,
+        s.vehicle_heartbeat_timeout_ms
     );
-    println!(
+    cli_output!(
         "  audit              {} ({} files x {} bytes)",
         cfg.audit.dir.display(),
         cfg.audit.max_files,
@@ -188,14 +206,14 @@ fn main() -> ExitCode {
 }
 
 fn run() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let args = match parse_args(std::env::args_os().skip(1)) {
         Parsed::Run(a) => a,
         Parsed::Exit(code) => return code,
     };
     let cfg = match Config::load(&args.config) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("error: {e}");
+            cli_error!("error: {e}");
             return ExitCode::from(2);
         }
     };

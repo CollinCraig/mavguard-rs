@@ -699,7 +699,7 @@ One JSON object per line in `mavguard-audit.jsonl`, rotated to
 
 | Field | Meaning |
 | --- | --- |
-| `seq` | Monotonic sequence number, continued across restarts. A number is used up when the writer takes a record, so one whose write fails leaves a gap. A record refused because the queue to the writer is full never gets a number and leaves no gap: the loss is counted in an `audit_events_dropped` record instead |
+| `seq` | Sequence number, continued across restarts when recoverable (see Durability below). A number is used up when the writer takes a record, so one whose write fails leaves a gap. A record refused because the queue to the writer is full never gets a number and leaves no gap: the loss is counted in an `audit_events_dropped` record instead |
 | `ts` | UTC wall clock, RFC 3339, milliseconds |
 | `mono_ms` | Milliseconds since the daemon started, unaffected by clock steps |
 | `event` | `ALLOWED`, `CLAMPED`, `DENIED`, `WATCHDOG_TRIP`, `PILOT_OVERRIDE`, `SYSTEM` |
@@ -735,9 +735,13 @@ which the SITL test checks against the daemon's own counters.
 
 Durability: `DENIED`, `WATCHDOG_TRIP`, `PILOT_OVERRIDE` and `SYSTEM` records
 are synced to storage as they are written. `ALLOWED` and `CLAMPED` records
-are synced on a timer, so a power cut can lose the most recent ones. On startup a torn final
-line left by a power cut is repaired and the sequence resumes from the last
-complete record. If the active file is removed while the daemon runs, the next
+are synced on a timer, so a power cut can lose the most recent ones.
+On startup the writer checks the last 64 KiB of the active file. It trims an incomplete final line
+when it can locate its start. Otherwise it leaves the damage in place and
+starts the next record on a new line. It resumes from the last readable
+sequence below 2^53 in that window, then tries the newest rotated file if
+needed. If neither window yields a sequence, numbering restarts at 1.
+If the active file is removed while the daemon runs, the next
 rotation starts a new one and keeps the older files. If a rotation moves the
 active file away and cannot create a new one, nothing is written until it can:
 the rotated files are never appended to.
