@@ -741,6 +741,8 @@ when it can locate its start. Otherwise it leaves the damage in place and
 starts the next record on a new line. It resumes from the last readable
 sequence below 2^53 in that window, then tries the newest rotated file if
 needed. If neither window yields a sequence, numbering restarts at 1.
+After sequence 2^53 - 1, further appends fail with `audit sequence exhausted`,
+including after a restart that recovers that record.
 If the active file is removed while the daemon runs, the next
 rotation starts a new one and keeps the older files. If a rotation moves the
 active file away and cannot create a new one, nothing is written until it can:

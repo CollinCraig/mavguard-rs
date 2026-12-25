@@ -335,7 +335,7 @@ impl RingWriter {
         })
     }
 
-    /// Sequence number the next record will get.
+    /// Next sequence number, or 2^53 if the sequence space is exhausted.
     pub fn next_seq(&self) -> u64 {
         self.next_seq
     }
@@ -345,6 +345,10 @@ impl RingWriter {
     /// a gap.
     pub fn append(&mut self, ev: &Event) -> io::Result<u64> {
         let seq = self.next_seq;
+        // Never emit a number that recovery would discard on restart.
+        if seq >= SEQ_LIMIT {
+            return Err(io::Error::other("audit sequence exhausted"));
+        }
         self.next_seq += 1;
         if self.detached {
             self.reopen()?;
@@ -1195,6 +1199,28 @@ pub(crate) mod tests {
         let last = bytes.trim_ascii_end().rsplit(|b| *b == b'\n').next();
         let v: Value = serde_json::from_slice(last.unwrap()).expect("valid JSON line");
         assert_eq!(v["reason"], "startup");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sequence_exhaustion_survives_restart() {
+        let dir = scratch_dir("seq-exhausted");
+        fs::create_dir_all(&dir).unwrap();
+        let active = RingWriter::active_path(&dir);
+        fs::write(&active, format!("{{\"seq\":{}}}\n", SEQ_LIMIT - 2)).unwrap();
+        let event = ev(Kind::System, "boundary");
+        let mut w = RingWriter::open(cfg(&dir, 1 << 20, 3)).unwrap();
+        assert_eq!(w.append(&event).unwrap(), SEQ_LIMIT - 1);
+        let before = fs::read(&active).unwrap();
+        let first = w.append(&event);
+        drop(w);
+
+        let mut reopened = RingWriter::open(cfg(&dir, 1 << 20, 3)).unwrap();
+        let second = reopened.append(&event);
+        assert!(first.is_err() && second.is_err(), "{first:?}, {second:?}");
+        assert_eq!(reopened.next_seq(), SEQ_LIMIT);
+        assert_eq!(fs::read(&active).unwrap(), before);
+        drop(reopened);
         fs::remove_dir_all(&dir).unwrap();
     }
 
